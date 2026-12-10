@@ -1,1 +1,5 @@
-
+streamlit
+numpy
+numpy-stl
+plotly
+pandas
