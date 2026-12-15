@@ -6,33 +6,11 @@ import streamlit as st
 from stl import mesh
 import plotly.graph_objects as go
 
-# --- إعداد الصفحة ---
-st.set_page_config(page_title="فاحص الأسطح ثلاثية الأبعاد ومتحكم ماكينة المكابس", layout="wide")
+# --- Page Setup ---
+st.set_page_config(page_title="3D STL Surface & Piston Array Controller", layout="wide")
+st.title("🚗⚙️ 3D STL Surface Inspector & Piston Machine Controller")
 
-# --- تنسيق الاتجاه العربي (RTL) مع الحفاظ على الرسومات والأكواد (LTR) ---
-st.markdown(
-    """
-    <style>
-    .stApp, [data-testid="stSidebar"] {
-        direction: rtl;
-        text-align: right;
-    }
-    .js-plotly-plot, pre, code, [data-testid="stCode"] {
-        direction: ltr !important;
-        text-align: left !important;
-    }
-    input[type="number"], input[type="text"] {
-        direction: ltr !important;
-        text-align: left !important;
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
-
-st.title("🚗⚙️ فاحص الأسطح ثلاثية الأبعاد (STL) ومتحكم ماكينة المكابس")
-
-# معاملات التحويل بالنسبة للمتر الواحد
+# Unit conversion factors relative to 1 meter
 UNIT_TO_METERS = {
     "nm": 1e-9,
     "mm": 1e-3,
@@ -40,16 +18,9 @@ UNIT_TO_METERS = {
     "m": 1.0,
 }
 
-UNIT_NAMES_AR = {
-    "nm": "نانومتر (nm)",
-    "mm": "مليمتر (mm)",
-    "cm": "سنتيمتر (cm)",
-    "m": "متر (m)",
-}
-
 
 def convert_units(values, from_unit: str, to_unit: str):
-    """تحويل القيم بين النانومتر والمليمتر والسنتيمتر والمتر."""
+    """Converts scalar or numpy array values between nm, mm, cm, and m."""
     if from_unit == to_unit:
         return values
     factor = UNIT_TO_METERS[from_unit] / UNIT_TO_METERS[to_unit]
@@ -57,7 +28,7 @@ def convert_units(values, from_unit: str, to_unit: str):
 
 
 def generate_demo_wavy_stl() -> mesh.Mesh:
-    """إنشاء سطح متموج ثلاثي الأبعاد تجريبي في الذاكرة للاختبار الفوري."""
+    """Generates a wavy 3D surface STL in memory for instant testing."""
     x = np.linspace(0, 20, 50)
     y = np.linspace(0, 20, 50)
     xv, yv = np.meshgrid(x, y)
@@ -85,7 +56,7 @@ def transform_axes_and_rotation(
     flips: tuple[bool, bool, bool],
     rot_deg: tuple[float, float, float],
 ) -> np.ndarray:
-    """إعادة تعيين أو عكس وتدوير المحاور (X, Y, Z) للمجسم ثلاثي الأبعاد."""
+    """Remaps/inverts coordinate axes and rotates the STL mesh in 3D."""
     idx_lookup = {"X": 0, "Y": 1, "Z": 2}
     out = np.empty_like(vectors)
 
@@ -113,7 +84,7 @@ def transform_axes_and_rotation(
 
 
 def compute_unit_normals(vectors: np.ndarray) -> np.ndarray:
-    """إعادة حساب المتجهات العمودية للمثلثات بعد تعديل المحاور أو التدوير."""
+    """Recomputes unit face normals after any axis swap, flip, or rotation."""
     v1 = vectors[:, 1] - vectors[:, 0]
     v2 = vectors[:, 2] - vectors[:, 0]
     cross_prod = np.cross(v1, v2)
@@ -129,15 +100,15 @@ def compute_realistic_vertex_colors(
     accent_hex: str = "#16181D",
 ) -> np.ndarray:
     """
-    تلوين المجسم بألوان واقعية بدون أي خريطة حرارية:
-    يكتشف التجاويف (مثل الشبك وفتحات التهوية) والجوانب الخارجية ويلونها بالأسود،
-    بينما يبقى الهيكل الرئيسي باللون الأبيض اللؤلؤي (أو اللون المختار).
+    Assigns realistic automotive/CAD colors to vertices without any heatmap:
+    - Detects recessed grilles/air intakes and outer side flanks -> painted black/accent
+    - Main sculpted exterior body -> painted crisp pearl white (or chosen body color)
     """
     verts = vectors.reshape(-1, 3)
 
-    if finish_mode == "أبيض لؤلؤي بالكامل":
+    if finish_mode == "Solid Pearl White":
         return np.full(len(verts), "#F4F6F9", dtype=object)
-    if finish_mode == "أسود مطفي / كربون":
+    if finish_mode == "Matte Black / Carbon":
         return np.full(len(verts), "#1E2128", dtype=object)
 
     vx, vy, vz = verts[:, 0], verts[:, 1], verts[:, 2]
@@ -150,11 +121,11 @@ def compute_realistic_vertex_colors(
     span_z = max(max_z - min_z, 1e-9)
     mid_x = 0.5 * (min_x + max_x)
 
-    # 1. اكتشاف الأطراف الجانبية الحادة
+    # 1. Detect outer side flanks / wing tips & steep side-facing walls
     tri_nx = np.repeat(np.abs(normals[:, 0]), 3)
     outer_side_mask = (np.abs(vx - mid_x) > 0.435 * span_x) | (tri_nx > 0.68)
 
-    # 2. اكتشاف التجاويف الغائرة (الشبك الأمامي وفتحات الهواء الجانبية)
+    # 2. Detect recessed pockets (such as front lower grille and side air intakes)
     grid_n = 28
     gx_idx = np.clip(((vx - min_x) / span_x * (grid_n - 1)).astype(int), 0, grid_n - 1)
     gy_idx = np.clip(((vy - min_y) / span_y * (grid_n - 1)).astype(int), 0, grid_n - 1)
@@ -176,7 +147,7 @@ def compute_realistic_vertex_colors(
 
 
 def calculate_surface_area(vectors: np.ndarray, normals: np.ndarray, top_surface_only: bool = False) -> float:
-    """حساب مساحة السطح ثلاثية الأبعاد الحقيقية من مثلثات STL."""
+    """Calculates true 3D surface area from triangle vectors."""
     if top_surface_only:
         upward_mask = normals[:, 2] > 0.01
         vectors = vectors[upward_mask]
@@ -192,8 +163,9 @@ def calculate_surface_area(vectors: np.ndarray, normals: np.ndarray, top_surface
 
 def sample_surface_z(vectors: np.ndarray, query_xy: np.ndarray, grid_res: int = 45) -> np.ndarray:
     """
-    حساب ارتفاع السطح Z بدقة عند أي إحداثيات (X, Y) بسرعة عالية
-    (يعالج أكثر من 500,000 مكبس في أجزاء من الثانية).
+    Fast spatial-bucketed barycentric interpolation to find exact top surface Z
+    at arbitrary (X, Y) coordinates (handles 500,000+ pistons in milliseconds).
+    Returns NaN where (X, Y) lies outside the STL footprint.
     """
     n_queries = len(query_xy)
     z_out = np.full(n_queries, np.nan, dtype=float)
@@ -281,7 +253,7 @@ def sample_surface_z(vectors: np.ndarray, query_xy: np.ndarray, grid_res: int = 
 
 
 def parse_piston_search(search_str: str) -> set:
-    """تحليل أرقام المكابس المدخلة مثل '10' أو '10, 25, 400' أو نطاق '100-150'."""
+    """Parses queries like '10', '10, 25, 400', or '100-150' into a set of integer IDs."""
     ids = set()
     for part in search_str.split(","):
         part = part.strip()
@@ -299,7 +271,7 @@ def parse_piston_search(search_str: str) -> set:
     return ids
 
 
-# --- تهيئة حالة الجلسة ---
+# --- Session State Init ---
 DEFAULT_STATES = {
     "custom_points": [],
     "selected_point": None,
@@ -323,7 +295,7 @@ for k, v in DEFAULT_STATES.items():
         st.session_state[k] = v
 
 
-# --- دوال الأزرار السريعة للمحاور والموقع والكاميرا ---
+# --- Callbacks for Axes & Position Snapping ---
 def reset_axes_cb():
     st.session_state["ax_x"] = "X"
     st.session_state["ax_y"] = "Y"
@@ -367,80 +339,70 @@ def set_camera_cb(preset_key: str):
     st.session_state["cam_trigger"] += 1
 
 
-# --- القائمة الجانبية ---
+# --- Sidebar Controls ---
 with st.sidebar:
-    st.header("📂 1. تحميل المجسم أو السطح (.STL)")
-    uploaded_file = st.file_uploader("ارفع ملف .STL (مثل صدام السيارة)", type=["stl"])
+    st.header("📂 1. Load Part / Surface (.STL)")
+    uploaded_file = st.file_uploader("Upload an .STL file (e.g. car bumper)", type=["stl"])
 
-    st.header("📏 2. الوحدات")
+    st.header("📏 2. Units")
     unit_options = ["nm", "mm", "cm", "m"]
-    stl_unit = st.selectbox(
-        "وحدة ملف STL (الإدخال)",
-        unit_options,
-        index=1,
-        format_func=lambda u: UNIT_NAMES_AR[u],
-    )
-    work_unit = st.selectbox(
-        "وحدة العرض والماكينة (الإخراج)",
-        unit_options,
-        index=1,
-        format_func=lambda u: UNIT_NAMES_AR[u],
-    )
+    stl_unit = st.selectbox("STL File Units (Input)", unit_options, index=1)
+    work_unit = st.selectbox("Display & Machine Units (Output)", unit_options, index=1)
 
-    # --- 3. تشطيب وألوان المجسم (بدون خريطة حرارية) ---
-    with st.expander("🎨 3. تشطيب وألوان المجسم (بدون خريطة حرارية)", expanded=True):
+    # --- 3. Part Finish / Actual Surface Colors (No Heatmap) ---
+    with st.expander("🎨 3. Part Finish & Colors (No Heatmap)", expanded=True):
         finish_mode = st.selectbox(
-            "مظهر السطح",
+            "Surface Finish",
             [
-                "هيكل أبيض + شبك وجوانب سوداء",
-                "أبيض لؤلؤي بالكامل",
-                "أسود مطفي / كربون",
-                "لونين مخصصين",
+                "White Body + Black Grilles & Sides",
+                "Solid Pearl White",
+                "Matte Black / Carbon",
+                "Custom Two-Tone",
             ],
         )
-        if finish_mode == "لونين مخصصين":
+        if finish_mode == "Custom Two-Tone":
             cc1, cc2 = st.columns(2)
-            body_color = cc1.color_picker("اللون الأساسي", "#F4F6F9")
-            accent_color = cc2.color_picker("الجوانب / الشبك", "#16181D")
+            body_color = cc1.color_picker("Main Body", "#F4F6F9")
+            accent_color = cc2.color_picker("Sides / Grilles", "#16181D")
         else:
             body_color = "#F4F6F9"
             accent_color = "#16181D"
 
-    # --- 4. اتجاه المحاور (X, Y, Z) ---
-    with st.expander("🧭 4. تغيير المحاور (X, Y, Z)", expanded=False):
-        st.caption("أعد ترتيب أو عكس أو تدوير المحاور لتحديد محور الارتفاع (Z):")
+    # --- 4. Axes Orientation ---
+    with st.expander("🧭 4. Axes Orientation (X, Y, Z)", expanded=False):
+        st.caption("Remap, flip, or rotate which STL axis acts as X, Y, and Z (Height):")
         a1, a2, a3 = st.columns(3)
-        ax_x = a1.selectbox("محور X الجديد", ["X", "Y", "Z"], key="ax_x")
-        ax_y = a2.selectbox("محور Y الجديد", ["X", "Y", "Z"], key="ax_y")
-        ax_z = a3.selectbox("Z الجديد (أعلى)", ["X", "Y", "Z"], key="ax_z")
+        ax_x = a1.selectbox("New X", ["X", "Y", "Z"], key="ax_x")
+        ax_y = a2.selectbox("New Y", ["X", "Y", "Z"], key="ax_y")
+        ax_z = a3.selectbox("New Z (Up)", ["X", "Y", "Z"], key="ax_z")
 
         f1, f2, f3 = st.columns(3)
-        flip_x = f1.checkbox("عكس -X", key="flip_x")
-        flip_y = f2.checkbox("عكس -Y", key="flip_y")
-        flip_z = f3.checkbox("عكس -Z", key="flip_z")
+        flip_x = f1.checkbox("Flip -X", key="flip_x")
+        flip_y = f2.checkbox("Flip -Y", key="flip_y")
+        flip_z = f3.checkbox("Flip -Z", key="flip_z")
 
         q1, q2, q3 = st.columns(3)
-        q1.button("تبديل Y↔Z", on_click=swap_yz_cb, use_container_width=True)
-        q2.button("قلب ±Z", on_click=flip_z_cb, use_container_width=True)
-        q3.button("إعادة ضبط", on_click=reset_axes_cb, use_container_width=True)
+        q1.button("Swap Y↔Z", on_click=swap_yz_cb, width="stretch")
+        q2.button("Flip ±Z", on_click=flip_z_cb, width="stretch")
+        q3.button("Reset", on_click=reset_axes_cb, width="stretch")
 
         r1, r2, r3 = st.columns(3)
-        rot_x = r1.number_input("تدوير X°", step=15.0, format="%.1f", key="rot_x")
-        rot_y = r2.number_input("تدوير Y°", step=15.0, format="%.1f", key="rot_y")
-        rot_z = r3.number_input("تدوير Z°", step=15.0, format="%.1f", key="rot_z")
+        rot_x = r1.number_input("Rot X°", step=15.0, format="%.1f", key="rot_x")
+        rot_y = r2.number_input("Rot Y°", step=15.0, format="%.1f", key="rot_y")
+        rot_z = r3.number_input("Rot Z°", step=15.0, format="%.1f", key="rot_z")
 
         if len({ax_x, ax_y, ax_z}) < 3:
-            st.warning("⚠️ تم ربط محورين بنفس المحور الأصلي — سيبدو المجسم مسطحاً!")
+            st.warning("⚠️ Two axes point to the same source axis—the model will look flat!")
 
-    # --- 5. تغيير أبعاد المجسم ---
-    with st.expander("📐 5. تغيير أبعاد المجسم", expanded=False):
+    # --- 5. Scale / Resize Dimensions ---
+    with st.expander("📐 5. Resize Part Dimensions", expanded=False):
         custom_scale_on = st.checkbox(
-            "تفعيل أبعاد X / Y / Z مخصصة",
+            "Enable Custom X / Y / Z Size",
             value=False,
-            help="تمديد أو تقليص مجسم STL ليطابق أبعاداً فيزيائية محددة.",
+            help="Stretch the STL object to fit exact physical X, Y, Z dimensions.",
         )
 
-# --- تحميل المجسم وتحويل الوحدات ---
+# --- Load Mesh & Convert Units ---
 if uploaded_file is not None:
     if st.session_state.get("last_file") != uploaded_file.name:
         st.session_state["last_file"] = uploaded_file.name
@@ -457,10 +419,10 @@ if uploaded_file is not None:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
 else:
-    st.info("👋 يتم عرض **سطح متموج تجريبي** حالياً. ارفع ملف `.stl` الخاص بك (مثل صدام كامري 2024) من القائمة الجانبية في أي وقت!")
+    st.info("👋 Showing built-in **wavy demo surface**. Upload your `camry_2024_front_bumper.stl` in the sidebar!")
     raw_mesh = generate_demo_wavy_stl()
 
-# الخطوة أ: التحويل لوحدة العمل وتطبيق المحاور والتدوير
+# Step A: Convert to work_unit + Apply Axes & Rotation
 vectors_unit = convert_units(raw_mesh.vectors.astype(float), stl_unit, work_unit)
 vectors_unit = transform_axes_and_rotation(
     vectors_unit,
@@ -469,7 +431,7 @@ vectors_unit = transform_axes_and_rotation(
     rot_deg=(rot_x, rot_y, rot_z),
 )
 
-# الخطوة ب: تغيير الأبعاد الاختياري
+# Step B: Optional Dimension Resize
 raw_min_x, raw_max_x = float(np.min(vectors_unit[:, :, 0])), float(np.max(vectors_unit[:, :, 0]))
 raw_min_y, raw_max_y = float(np.min(vectors_unit[:, :, 1])), float(np.max(vectors_unit[:, :, 1]))
 raw_min_z, raw_max_z = float(np.min(vectors_unit[:, :, 2])), float(np.max(vectors_unit[:, :, 2]))
@@ -477,13 +439,13 @@ raw_min_z, raw_max_z = float(np.min(vectors_unit[:, :, 2])), float(np.max(vector
 if custom_scale_on:
     with st.sidebar:
         target_len_x = st.number_input(
-            f"عرض المجسم X ({work_unit})", min_value=0.0001, value=max(raw_max_x - raw_min_x, 1.0), format="%.4f"
+            f"Part Width X ({work_unit})", min_value=0.0001, value=max(raw_max_x - raw_min_x, 1.0), format="%.4f"
         )
         target_len_y = st.number_input(
-            f"عمق المجسم Y ({work_unit})", min_value=0.0001, value=max(raw_max_y - raw_min_y, 1.0), format="%.4f"
+            f"Part Depth Y ({work_unit})", min_value=0.0001, value=max(raw_max_y - raw_min_y, 1.0), format="%.4f"
         )
         target_span_z = st.number_input(
-            f"ارتفاع المجسم Z ({work_unit})", min_value=0.0001, value=max(raw_max_z - raw_min_z, 1.0), format="%.4f"
+            f"Part Height Span Z ({work_unit})", min_value=0.0001, value=max(raw_max_z - raw_min_z, 1.0), format="%.4f"
         )
 
     sx = target_len_x / max(raw_max_x - raw_min_x, 1e-12)
@@ -498,64 +460,64 @@ pre_min_x, pre_max_x = float(np.min(vectors_unit[:, :, 0])), float(np.max(vector
 pre_min_y, pre_max_y = float(np.min(vectors_unit[:, :, 1])), float(np.max(vectors_unit[:, :, 1]))
 pre_min_z, pre_max_z = float(np.min(vectors_unit[:, :, 2])), float(np.max(vectors_unit[:, :, 2]))
 
-# --- 6. تحريك موقع المجسم (مثلاً نقل الطرف من X=9 إلى X=0) ---
+# --- 6. Move / Shift STL Position (e.g. Move tip from X=9 to X=0) ---
 with st.sidebar:
-    with st.expander("🚚 6. تحريك موقع المجسم (ΔX, ΔY, ΔZ)", expanded=True):
+    with st.expander("🚚 6. Move STL Position (ΔX, ΔY, ΔZ)", expanded=True):
         st.caption(
-            f"قبل التحريك: يبدأ X عند `{pre_min_x:.3f}`، و Y عند `{pre_min_y:.3f}`، و Z عند `{pre_min_z:.3f}` {work_unit}"
+            f"Before move: X starts at `{pre_min_x:.3f}`, Y at `{pre_min_y:.3f}`, Z at `{pre_min_z:.3f}` {work_unit}"
         )
         s1, s2, s3 = st.columns(3)
-        shift_x = s1.number_input("إزاحة ΔX", step=1.0, format="%.4f", key="shift_x")
-        shift_y = s2.number_input("إزاحة ΔY", step=1.0, format="%.4f", key="shift_y")
-        shift_z = s3.number_input("إزاحة ΔZ", step=1.0, format="%.4f", key="shift_z")
+        shift_x = s1.number_input("Move ΔX", step=1.0, format="%.4f", key="shift_x")
+        shift_y = s2.number_input("Move ΔY", step=1.0, format="%.4f", key="shift_y")
+        shift_z = s3.number_input("Move ΔZ", step=1.0, format="%.4f", key="shift_z")
 
         b_x, b_y, b_z = st.columns(3)
         b_x.button(
-            "أدنى X ← 0",
+            "Min X → 0",
             on_click=snap_min_axis_cb,
             args=("shift_x", pre_min_x),
-            use_container_width=True,
+            width="stretch",
         )
         b_y.button(
-            "أدنى Y ← 0",
+            "Min Y → 0",
             on_click=snap_min_axis_cb,
             args=("shift_y", pre_min_y),
-            use_container_width=True,
+            width="stretch",
         )
         b_z.button(
-            "أدنى Z ← 0",
+            "Min Z → 0",
             on_click=snap_min_axis_cb,
             args=("shift_z", pre_min_z),
-            use_container_width=True,
+            width="stretch",
         )
 
         z1, z2 = st.columns(2)
         z1.button(
-            "🎯 تصفير الكل (0,0,0)",
+            "🎯 Zero All (0,0,0)",
             on_click=zero_all_axes_cb,
             args=(pre_min_x, pre_min_y, pre_min_z),
-            use_container_width=True,
+            width="stretch",
         )
-        z2.button("إلغاء الإزاحة", on_click=reset_shift_cb, use_container_width=True)
+        z2.button("Reset Move", on_click=reset_shift_cb, width="stretch")
 
-    st.header("👁️ 7. العرض والمساحة والأرضية")
+    st.header("👁️ 7. View, Area & Ground")
     true_aspect = st.checkbox(
-        "نسب أبعاد حقيقية 1:1 ثلاثية الأبعاد",
+        "True 1:1 physical 3D proportions",
         value=True,
-        help="يعرض النسب الفيزيائية الحقيقية للمجسم. أوقف التفعيل إذا بدت الأبعاد الكبيرة نحيفة جداً.",
+        help="Shows true physical proportions of your bumper. Uncheck if extreme dimensions look thin.",
     )
-    show_axes_triad = st.checkbox("إظهار أسهم المحاور ثلاثية الأبعاد (X, Y, Z)", value=True)
+    show_axes_triad = st.checkbox("Show 3D Axes Arrows (X, Y, Z)", value=True)
     top_only = st.checkbox(
-        "حساب مساحة السطح العلوي فقط (+Z)",
+        "Top surface area only (+Z faces)",
         value=False,
-        help="فعّل هذا الخيار إذا كان المجسم كتلة مصمتة وتريد مساحة الوجه العلوي فقط.",
+        help="Turn ON if your STL is a solid block and you only want upward-facing triangles.",
     )
     ground_mode = st.radio(
-        "أين مستوى الأرضية؟",
-        ["Z = 0 (نقطة الأصل القياسية)", "أخفض نقطة في مجسم STL", "ارتفاع Z مخصص"],
+        "Where is the ground?",
+        ["Z = 0 (Standard origin)", "Lowest point of STL", "Custom Z height"],
     )
 
-# الخطوة ج: تطبيق الإزاحة المكانية (ΔX, ΔY, ΔZ)
+# Step C: Apply Translation Shift (ΔX, ΔY, ΔZ)
 vectors_unit[:, :, 0] += shift_x
 vectors_unit[:, :, 1] += shift_y
 vectors_unit[:, :, 2] += shift_z
@@ -571,63 +533,63 @@ min_z, max_z = float(np.min(vectors_unit[:, :, 2])), float(np.max(vectors_unit[:
 part_size_x = max_x - min_x
 part_size_y = max_y - min_y
 
-if ground_mode == "Z = 0 (نقطة الأصل القياسية)":
+if ground_mode == "Z = 0 (Standard origin)":
     ground_z = 0.0
-elif ground_mode == "أخفض نقطة في مجسم STL":
+elif ground_mode == "Lowest point of STL":
     ground_z = min_z
 else:
-    ground_z = st.sidebar.number_input(f"ارتفاع الأرضية المخصص Z ({work_unit})", value=0.0, step=1.0, format="%.4f")
+    ground_z = st.sidebar.number_input(f"Custom Ground Z ({work_unit})", value=0.0, step=1.0, format="%.4f")
 
 total_area = calculate_surface_area(vectors_unit, normals, top_surface_only=top_only)
 
-# --- التبويبان الرئيسيان ---
-tab_inspector, tab_pistons = st.tabs(["🚗 فحص السطح ثلاثي الأبعاد والداخل والنقاط", "🏭 ماكينة المكابس بحجم غرفة وتوليد الكود"])
+# --- Two Main Tabs ---
+tab_inspector, tab_pistons = st.tabs(["🚗 3D Surface, Inside View & Custom X/Y/Z", "🏭 Room-Sized Piston Machine & Code"])
 
 # ==============================================================================
-# التبويب 1: فحص السطح ثلاثي الأبعاد وزوايا الكاميرا والنقاط المخصصة
+# TAB 1: 3D SURFACE, CAMERA POSITIONS & CUSTOM X, Y, Z POINTS
 # ==============================================================================
 with tab_inspector:
     col1, col2, col3, col4 = st.columns(4)
-    col1.metric("إجمالي مساحة السطح", f"{total_area:,.3f} {work_unit}²")
-    col2.metric("حدود X (من الطرف للطرف)", f"{min_x:,.2f} → {max_x:,.2f} {work_unit}")
-    col3.metric("حدود Y و Z", f"Y: {min_y:,.1f}→{max_y:,.1f} | Z: {min_z:,.1f}→{max_z:,.1f}")
+    col1.metric("Total Surface Area", f"{total_area:,.3f} {work_unit}²")
+    col2.metric("X Bounds (Tip → Tip)", f"{min_x:,.2f} → {max_x:,.2f} {work_unit}")
+    col3.metric("Y / Z Bounds", f"Y: {min_y:,.1f}→{max_y:,.1f} | Z: {min_z:,.1f}→{max_z:,.1f}")
 
     selected_pt = st.session_state.get("selected_point")
     if selected_pt is not None:
         px, py, pz = selected_pt
         col4.metric(
-            "🎯 الارتفاع عن الأرضية",
+            "🎯 Height to Ground",
             f"{abs(pz - ground_z):,.4f} {work_unit}",
             delta=f"Z = {pz:,.3f} {work_unit}",
         )
     else:
-        col4.metric("🎯 الارتفاع عن الأرضية", "مرر الماوس على المجسم 👇")
+        col4.metric("🎯 Height to Ground", "Hover anywhere on 3D model 👇")
 
-    # --- أزرار الكاميرا السريعة (لتفقد الخارج أو التجويف الداخلي) ---
-    st.caption("🎥 **زوايا الكاميرا السريعة** (أو اسحب بالزر الأيسر للتدوير الحر 360°، وبالزر الأيمن للتحريك، وبالعجلة للتقريب):")
+    # --- Camera Quick-Snap Buttons (One-Shot so they never lock your mouse!) ---
+    st.caption("🎥 **Quick Camera Angles** (or drag freely in 3D with left mouse button, right-click drag to pan, scroll to zoom):")
     cam_cols = st.columns(6)
     cam_buttons = [
-        ("🎥 منظور 3D", "iso"),
-        ("🔍 من الداخل / التجويف", "inside"),
-        ("⬇️ من الأسفل", "bottom"),
-        ("⬆️ من الأعلى", "top"),
-        ("🚗 من الأمام", "front"),
-        ("📐 من الجانب", "side"),
+        ("🎥 3D Isometric", "iso"),
+        ("🔍 Inside Cavity", "inside"),
+        ("⬇️ Underside", "bottom"),
+        ("⬆️ Top View", "top"),
+        ("🚗 Front View", "front"),
+        ("📐 Side View", "side"),
     ]
     for b_col, (b_label, b_key) in zip(cam_cols, cam_buttons):
-        b_col.button(b_label, on_click=set_camera_cb, args=(b_key,), use_container_width=True)
+        b_col.button(b_label, on_click=set_camera_cb, args=(b_key,), width="stretch")
 
     opt_c1, opt_c2, opt_c3 = st.columns([1.4, 1.0, 0.8])
     interaction_mode = opt_c1.radio(
-        "وضع الماوس",
+        "Mouse Mode",
         [
-            "🔄 تدوير حر ثلاثي الأبعاد (سلس)",
-            "🎯 النقر لتثبيت خط قياس الارتفاع",
+            "🔄 3D Free Orbit (Smooth Rotate & Zoom)",
+            "🎯 Click-to-Pin Laser Height",
         ],
         horizontal=True,
     )
-    surface_opacity = opt_c2.slider("الشفافية (رؤية داخلية X-Ray)", min_value=0.20, max_value=1.0, value=1.0, step=0.05)
-    show_wireframe = opt_c3.checkbox("شبكة المثلثات", value=False)
+    surface_opacity = opt_c2.slider("Opacity (X-Ray Inside View)", min_value=0.20, max_value=1.0, value=1.0, step=0.05)
+    show_wireframe = opt_c3.checkbox("Wireframe", value=False)
 
     CAMERA_VIEWS = {
         "iso": dict(eye=dict(x=1.45, y=-1.55, z=1.15), up=dict(x=0, y=0, z=1)),
@@ -638,56 +600,56 @@ with tab_inspector:
         "side": dict(eye=dict(x=2.2, y=0.0, z=0.2), up=dict(x=0, y=0, z=1)),
     }
 
-    # --- قسم إدخال نقاط (X, Y, Z) مخصصة ---
-    with st.expander("📍 إضافة نقاط (X, Y, Z) مخصصة وقياس ارتفاعها عن الأرضية", expanded=False):
+    # --- Custom X, Y, Z Point Input Section ---
+    with st.expander("📍 Add Custom (X, Y, Z) Points & Measure Height to Ground", expanded=False):
         c1, c2, c3, c4, c5 = st.columns([1.2, 1.2, 1.2, 1.6, 1.2])
-        in_x = c1.number_input(f"إحداثي X مخصص ({work_unit})", value=round((min_x + max_x) / 2, 4), format="%.4f")
-        in_y = c2.number_input(f"إحداثي Y مخصص ({work_unit})", value=round((min_y + max_y) / 2, 4), format="%.4f")
+        in_x = c1.number_input(f"Custom X ({work_unit})", value=round((min_x + max_x) / 2, 4), format="%.4f")
+        in_y = c2.number_input(f"Custom Y ({work_unit})", value=round((min_y + max_y) / 2, 4), format="%.4f")
         snap_to_stl = c4.checkbox(
-            "تثبيت Z تلقائياً على سطح STL عند (X, Y)",
+            "Snap Z to STL surface at (X, Y)",
             value=True,
-            help="ألغِ التحديد إذا أردت كتابة ارتفاع Z مخصص يدوياً.",
+            help="Uncheck if you want to type your own custom Z height manually.",
         )
 
         if snap_to_stl:
             sampled = sample_surface_z(vectors_unit, np.array([[in_x, in_y]]))[0]
             if np.isnan(sampled):
-                c3.warning("خارج حدود STL")
+                c3.warning("Outside STL X/Y")
                 in_z = ground_z
             else:
                 in_z = float(sampled)
-                c3.number_input(f"ارتفاع السطح Z ({work_unit})", value=round(in_z, 5), format="%.5f", disabled=True)
+                c3.number_input(f"Surface Z ({work_unit})", value=round(in_z, 5), format="%.5f", disabled=True)
         else:
-            in_z = c3.number_input(f"إحداثي Z مخصص ({work_unit})", value=round(max_z, 4), format="%.4f")
+            in_z = c3.number_input(f"Custom Z ({work_unit})", value=round(max_z, 4), format="%.4f")
 
         with c5:
             st.write("")
             st.write("")
-            if st.button("➕ رسم النقطة", use_container_width=True):
+            if st.button("➕ Plot Point", width="stretch"):
                 st.session_state["custom_points"].append(
                     {
                         "X": round(in_x, 5),
                         "Y": round(in_y, 5),
                         "Z": round(in_z, 5),
-                        "الارتفاع عن الأرضية": round(abs(in_z - ground_z), 5),
-                        "الوحدة": work_unit,
-                        "الوضع": "سطح STL" if snap_to_stl else "يدوي X,Y,Z",
+                        "Height to Ground": round(abs(in_z - ground_z), 5),
+                        "Unit": work_unit,
+                        "Mode": "STL Surface" if snap_to_stl else "Manual X,Y,Z",
                     }
                 )
                 st.session_state["selected_point"] = (in_x, in_y, in_z)
 
         if st.session_state["custom_points"]:
             for pt in st.session_state["custom_points"]:
-                pt["الارتفاع عن الأرضية"] = round(abs(pt["Z"] - ground_z), 5)
-                pt["الوحدة"] = work_unit
+                pt["Height to Ground"] = round(abs(pt["Z"] - ground_z), 5)
+                pt["Unit"] = work_unit
 
             cp_col1, cp_col2 = st.columns([5, 1])
-            cp_col1.dataframe(pd.DataFrame(st.session_state["custom_points"]), use_container_width=True, hide_index=True)
-            if cp_col2.button("🗑️ مسح النقاط", use_container_width=True):
+            cp_col1.dataframe(pd.DataFrame(st.session_state["custom_points"]), width="stretch", hide_index=True)
+            if cp_col2.button("🗑️ Clear Points", width="stretch"):
                 st.session_state["custom_points"] = []
                 st.rerun()
 
-    # --- بناء المجسم ثلاثي الأبعاد بالألوان الواقعية ---
+    # --- Build Realistic 3D Mesh Plot (Zero Heatmap, Zero Dot Clutter) ---
     verts = vectors_unit.reshape(-1, 3)
     vert_heights = np.abs(verts[:, 2] - ground_z)
     i_idx = np.arange(0, len(verts), 3)
@@ -696,7 +658,7 @@ with tab_inspector:
 
     fig = go.Figure()
 
-    # 1. المجسم الملون بالأبيض والأسود الواقعي
+    # 1. Realistic White & Black Shaded Surface Mesh (with direct hover height readout)
     fig.add_trace(
         go.Mesh3d(
             x=verts[:, 0],
@@ -715,13 +677,13 @@ with tab_inspector:
                 f"<b>X:</b> %{{x:.3f}} {work_unit}<br>"
                 f"<b>Y:</b> %{{y:.3f}} {work_unit}<br>"
                 f"<b>Z:</b> %{{z:.3f}} {work_unit}<br>"
-                f"<b>الارتفاع عن الأرضية:</b> %{{customdata:.3f}} {work_unit}<extra></extra>"
+                f"<b>Height to Ground:</b> %{{customdata:.3f}} {work_unit}<extra></extra>"
             ),
-            name="مجسم STL",
+            name="STL Part",
         )
     )
 
-    # شبكة المثلثات الاختيارية
+    # Optional Wireframe Overlay
     if show_wireframe:
         step_tri = max(1, len(vectors_unit) // 4500)
         sub_tris = vectors_unit[::step_tri]
@@ -736,17 +698,17 @@ with tab_inspector:
                 mode="lines",
                 line=dict(color="rgba(120, 130, 145, 0.35)", width=1),
                 hoverinfo="skip",
-                name="شبكة المثلثات",
+                name="Wireframe",
             )
         )
 
-    # 2. أسهم المحاور ثلاثية الأبعاد عند نقطة الأصل (0,0,0)
+    # 2. Visual 3D Coordinate Axes Triad at Origin (0,0,0)
     if show_axes_triad:
         axis_len = max(part_size_x, part_size_y, max_z - min_z, 1.0) * 0.22
         axes_specs = [
-            ("محور X", [0, axis_len], [0, 0], [0, 0], "#EF4444"),
-            ("محور Y", [0, 0], [0, axis_len], [0, 0], "#22C55E"),
-            ("محور Z", [0, 0], [0, 0], [0, axis_len], "#3B82F6"),
+            ("X Axis", [0, axis_len], [0, 0], [0, 0], "#EF4444"),
+            ("Y Axis", [0, 0], [0, axis_len], [0, 0], "#22C55E"),
+            ("Z Axis", [0, 0], [0, 0], [0, axis_len], "#3B82F6"),
         ]
         for ax_label, ax_xs, ax_ys, ax_zs, ax_color in axes_specs:
             fig.add_trace(
@@ -756,7 +718,7 @@ with tab_inspector:
                     z=ax_zs,
                     mode="lines+text",
                     line=dict(color=ax_color, width=6),
-                    text=["", f"+{ax_label[-1]}"],
+                    text=["", f"+{ax_label[0]}"],
                     textposition="top center",
                     textfont=dict(color=ax_color, size=13),
                     hoverinfo="skip",
@@ -764,7 +726,7 @@ with tab_inspector:
                 )
             )
 
-    # 3. رسم جميع النقاط المخصصة وخطوطها العمودية
+    # 3. Plot All Custom X, Y, Z Points + Drop Lines
     for idx_cp, cp in enumerate(st.session_state["custom_points"], start=1):
         cx, cy, cz = cp["X"], cp["Y"], cp["Z"]
         fig.add_trace(
@@ -775,11 +737,11 @@ with tab_inspector:
                 mode="lines+markers",
                 line=dict(color="#F97316", width=5),
                 marker=dict(size=6, color="#F97316", symbol="circle"),
-                name=f"نقطة #{idx_cp} (ارتفاع={abs(cz - ground_z):.3f} {work_unit})",
+                name=f"Custom #{idx_cp} (H={abs(cz - ground_z):.3f} {work_unit})",
             )
         )
 
-    # 4. تمييز النقطة المثبتة بالنقر
+    # 4. Highlight Active Pinned Point
     if selected_pt is not None:
         px, py, pz = selected_pt
         fig.add_trace(
@@ -789,7 +751,7 @@ with tab_inspector:
                 z=[pz],
                 mode="markers",
                 marker=dict(size=8, color="#EF4444", symbol="diamond"),
-                name="النقطة المحددة",
+                name="Pinned Point",
             )
         )
         fig.add_trace(
@@ -800,11 +762,12 @@ with tab_inspector:
                 mode="lines+markers",
                 line=dict(color="#EF4444", width=6),
                 marker=dict(size=4, color="#EF4444"),
-                name=f"الارتفاع = {abs(pz - ground_z):.4f} {work_unit}",
+                name=f"Height = {abs(pz - ground_z):.4f} {work_unit}",
             )
         )
 
-    active_cam = CAMERA_VIEWS[st.session_state["cam_preset"]]
+    # Safe camera lookup (prevents KeyError if an old preset string was cached in session_state)
+    active_cam = CAMERA_VIEWS.get(st.session_state.get("cam_preset", "iso"), CAMERA_VIEWS["iso"])
     fig.update_layout(
         height=650,
         margin=dict(l=0, r=0, t=20, b=0),
@@ -825,7 +788,7 @@ with tab_inspector:
     if interaction_mode.startswith("🎯"):
         event = st.plotly_chart(
             fig,
-            use_container_width=True,
+            width="stretch",
             config=plot_cfg,
             on_select="rerun",
             selection_mode="points",
@@ -841,69 +804,69 @@ with tab_inspector:
     else:
         st.plotly_chart(
             fig,
-            use_container_width=True,
+            width="stretch",
             config=plot_cfg,
             key="stl_3d_orbit_viewer",
         )
 
 # ==============================================================================
-# التبويب 2: ماكينة المكابس بحجم غرفة وتوليد كود التشغيل
+# TAB 2: ROOM-SIZED PISTON MACHINE & CAR BUMPER FORMING (NO HEATMAP)
 # ==============================================================================
 with tab_pistons:
-    st.subheader("🏭 إعداد طاولة الماكينة (بحجم غرفة) وتشكيل المجسم")
+    st.subheader("🏭 Room-Sized Machine Bed & Part Forming Setup")
     st.caption(
-        f"يعتمد على إحداثيات المجسم الحالية بعد التحريك وتعديل المحاور (`X: {min_x:.2f}→{max_x:.2f}`، `Y: {min_y:.2f}→{max_y:.2f} {work_unit}`)."
+        f"Uses your current transformed/moved STL coordinates (`X: {min_x:.2f}→{max_x:.2f}`, `Y: {min_y:.2f}→{max_y:.2f} {work_unit}`)."
     )
 
     bed_col1, bed_col2 = st.columns([1.4, 2.6])
     bed_mode = bed_col1.radio(
-        "مساحة طاولة الماكينة",
+        "Machine Bed Footprint",
         [
-            "طاولة ماكينة مخصصة / بحجم غرفة",
-            "مطابقة الطاولة لحجم مجسم STL تلقائياً",
+            "Room-Sized / Custom Machine Bed",
+            "Auto-Fit Bed to STL Part",
         ],
     )
 
-    if bed_mode == "طاولة ماكينة مخصصة / بحجم غرفة":
+    if bed_mode == "Room-Sized / Custom Machine Bed":
         default_bed_x = round(max(float(convert_units(4000.0, "mm", work_unit)), max_x + 200.0, part_size_x * 1.5), 4)
         default_bed_y = round(max(float(convert_units(3000.0, "mm", work_unit)), max_y + 200.0, part_size_y * 1.5), 4)
 
         b1, b2, b3 = bed_col2.columns(3)
         bed_width_x = b1.number_input(
-            f"عرض طاولة الماكينة X ({work_unit})",
+            f"Machine Bed Width X ({work_unit})",
             min_value=0.0001,
             value=default_bed_x,
             format="%.3f",
             key=f"bed_x_{work_unit}",
         )
         bed_depth_y = b2.number_input(
-            f"عمق طاولة الماكينة Y ({work_unit})",
+            f"Machine Bed Depth Y ({work_unit})",
             min_value=0.0001,
             value=default_bed_y,
             format="%.3f",
             key=f"bed_y_{work_unit}",
         )
         place_mode = b3.selectbox(
-            "موضع المجسم على الطاولة",
+            "Part Position on Bed",
             [
-                "إبقاء إحداثيات (X, Y) الأصلية للمجسم",
-                "توسيط المجسم في منتصف الطاولة",
-                "إزاحة (X, Y) مخصصة",
+                "Keep STL's Exact (X, Y) Coordinates",
+                "Center on Bed",
+                "Custom X / Y Offset",
             ],
         )
 
         bed_min_x, bed_max_x = 0.0, bed_width_x
         bed_min_y, bed_max_y = 0.0, bed_depth_y
 
-        if place_mode == "إبقاء إحداثيات (X, Y) الأصلية للمجسم":
+        if place_mode == "Keep STL's Exact (X, Y) Coordinates":
             bed_shift_x, bed_shift_y = 0.0, 0.0
-        elif place_mode == "توسيط المجسم في منتصف الطاولة":
+        elif place_mode == "Center on Bed":
             bed_shift_x = ((bed_width_x - part_size_x) / 2.0) - min_x
             bed_shift_y = ((bed_depth_y - part_size_y) / 2.0) - min_y
         else:
             o1, o2 = bed_col2.columns(2)
-            offset_x = o1.number_input(f"بداية المجسم X على الطاولة ({work_unit})", value=round(max((bed_width_x - part_size_x) / 2.0, 0.0), 3))
-            offset_y = o2.number_input(f"بداية المجسم Y على الطاولة ({work_unit})", value=round(max((bed_depth_y - part_size_y) / 2.0, 0.0), 3))
+            offset_x = o1.number_input(f"Part Start X on Bed ({work_unit})", value=round(max((bed_width_x - part_size_x) / 2.0, 0.0), 3))
+            offset_y = o2.number_input(f"Part Start Y on Bed ({work_unit})", value=round(max((bed_depth_y - part_size_y) / 2.0, 0.0), 3))
             bed_shift_x = offset_x - min_x
             bed_shift_y = offset_y - min_y
     else:
@@ -912,7 +875,7 @@ with tab_pistons:
         bed_width_x = part_size_x
         bed_depth_y = part_size_y
         bed_shift_x, bed_shift_y = 0.0, 0.0
-        bed_col2.info(f"طاولة الماكينة مطابقة تماماً لحجم المجسم: **{bed_width_x:,.3f} × {bed_depth_y:,.3f} {work_unit}**")
+        bed_col2.info(f"Machine bed matches STL part exactly: **{bed_width_x:,.3f} × {bed_depth_y:,.3f} {work_unit}**")
 
     bed_vectors = vectors_unit.copy()
     bed_vectors[:, :, 0] += bed_shift_x
@@ -920,21 +883,21 @@ with tab_pistons:
     part_bed_min_x, part_bed_max_x = min_x + bed_shift_x, max_x + bed_shift_x
     part_bed_min_y, part_bed_max_y = min_y + bed_shift_y, max_y + bed_shift_y
 
-    st.markdown("#### 🔩 كثافة المكابس وحدود الشوط")
+    st.markdown("#### 🔩 Piston Density & Stroke Limits")
     d_mode_col, d_cfg_col = st.columns([1.4, 2.6])
     density_mode = d_mode_col.radio(
-        "طريقة تحديد المكابس",
+        "How to Define Pistons?",
         [
-            "حسب المسافة بين كل مكبس والآخر (ماكينة حقيقية)",
-            "حسب العدد الإجمالي للمكابس",
+            "By Piston Spacing / Pitch (Real Machine)",
+            "By Total Number of Pistons",
         ],
     )
 
-    if density_mode == "حسب المسافة بين كل مكبس والآخر (ماكينة حقيقية)":
+    if density_mode == "By Piston Spacing / Pitch (Real Machine)":
         default_pitch = round(max(bed_width_x / 120.0, float(convert_units(10.0, "mm", work_unit))), 4)
         sp1, sp2 = d_cfg_col.columns(2)
         pitch_val = sp1.number_input(
-            f"المسافة بين مراكز المكابس ({work_unit})",
+            f"Piston Center-to-Center Spacing ({work_unit})",
             min_value=0.0001,
             value=default_pitch,
             format="%.4f",
@@ -944,14 +907,14 @@ with tab_pistons:
         rows_count = max(2, int(np.floor(bed_depth_y / pitch_val)) + 1)
         num_pistons = rows_count * cols_count
         sp2.info(
-            f"الشبكة المحسوبة تلقائياً لهذه الغرفة:\n\n"
-            f"**{rows_count:,} صف × {cols_count:,} عمود = {num_pistons:,} مكبس**"
+            f"Auto-calculated grid for this room:\n\n"
+            f"**{rows_count:,} rows × {cols_count:,} cols = {num_pistons:,} pistons**"
         )
     else:
         tc1, tc2 = d_cfg_col.columns(2)
         num_pistons = int(
             tc1.number_input(
-                "العدد الإجمالي للمكابس",
+                "Total Number of Pistons",
                 min_value=1,
                 max_value=5000000,
                 value=50000,
@@ -964,30 +927,30 @@ with tab_pistons:
         pitch_x = bed_width_x / max(cols_count - 1, 1)
         pitch_y = bed_depth_y / max(rows_count - 1, 1)
         tc2.info(
-            f"الشبكة: **{rows_count:,} صف × {cols_count:,} عمود**\n\n"
-            f"المسافة: **{pitch_x:.3f} × {pitch_y:.3f} {work_unit}**"
+            f"Grid: **{rows_count:,} rows × {cols_count:,} cols**\n\n"
+            f"Spacing: **{pitch_x:.3f} × {pitch_y:.3f} {work_unit}**"
         )
 
     if num_pistons > 1000000:
-        st.error("⚠️ أكثر من 1,000,000 مكبس سيبطئ المتصفح! زِد المسافة بين المكابس أو قلل العدد لأقل من مليون.")
+        st.error("⚠️ Over 1,000,000 pistons will slow down your browser! Increase spacing or lower the piston count under 1,000,000.")
         st.stop()
 
     p1, p2, p3, p4 = st.columns(4)
-    start_id = int(p1.number_input("رقم بداية ترقيم المكابس", min_value=0, max_value=10000000, value=1, step=1))
+    start_id = int(p1.number_input("Starting Piston ID", min_value=0, max_value=10000000, value=1, step=1))
     piston_min_h = p2.number_input(
-        f"أدنى ارتفاع للمكبس ({work_unit})",
+        f"Piston Lowest Height ({work_unit})",
         value=round(min_z, 4),
         format="%.4f",
         key=f"pmin_{work_unit}_{custom_scale_on}_{flip_z}",
     )
     piston_max_h = p3.number_input(
-        f"أقصى ارتفاع شوط للمكبس ({work_unit})",
+        f"Piston Max Stroke Height ({work_unit})",
         value=round(max_z, 4),
         format="%.4f",
         key=f"pmax_{work_unit}_{custom_scale_on}_{flip_z}",
     )
     step_resolution = p4.number_input(
-        f"دقة خطوة المحرك ({work_unit}، 0 = دقيق)",
+        f"Motor Step Resolution ({work_unit}, 0 = exact)",
         min_value=0.0,
         value=0.0,
         format="%.5f",
@@ -995,27 +958,27 @@ with tab_pistons:
 
     e1, e2, e3 = st.columns([1.2, 1.5, 1.5])
     piston_speed = e1.number_input(
-        f"سرعة صعود المكبس ({work_unit}/ثانية)",
+        f"Piston Lift Speed ({work_unit}/sec)",
         min_value=0.0001,
         value=25.0,
         format="%.3f",
     )
     code_style = e2.selectbox(
-        "صيغة كود الماكينة",
+        "Machine Code Format",
         [
-            "P<id>: <up> <unit>   (مثال: P10: 4.2500 mm)",
-            "G0 P<id> Z<up>       (صيغة G-Code)",
-            "PISTON_<id> = <up>   (تعريف متغيرات)",
-            "<id>,<up>            (أزواج رقمية CSV)",
+            "P<id>: <up> <unit>   (e.g. P10: 4.2500 mm)",
+            "G0 P<id> Z<up>       (G-Code style)",
+            "PISTON_<id> = <up>   (Variable assignment)",
+            "<id>,<up>            (Raw CSV pairs)",
         ],
     )
     only_moving_code = e3.checkbox(
-        "تصدير المكابس المتحركة فقط (مقدار الصعود > 0)",
+        "Only export moving pistons (Go Up > 0)",
         value=True,
     )
 
     if piston_max_h < piston_min_h:
-        st.error("⚠️ أقصى ارتفاع للمكبس يجب أن يكون أكبر من أو يساوي أدنى ارتفاع!")
+        st.error("⚠️ Piston Max Stroke Height must be greater than or equal to Piston Lowest Height!")
     else:
         gx = np.linspace(bed_min_x, bed_max_x, cols_count)
         gy = np.linspace(bed_min_y, bed_max_y, rows_count)
@@ -1054,39 +1017,38 @@ with tab_pistons:
         max_neighbor_jump = max(dx_jump, dy_jump)
 
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("إجمالي مكابس الغرفة", f"{num_pistons:,}")
-        m2.metric("المكابس النشطة للتشكيل", f"{under_part_count:,}", delta=f"{(under_part_count / num_pistons * 100):.1f}% من الطاولة")
-        m3.metric("أعلى صعود مطلوب", f"{float(np.max(piston_go_up)):,.4f} {work_unit}")
-        m4.metric("مكابس وصلت للحد الأقصى", f"{int(np.sum(clipped_high)):,} مكبس")
+        m1.metric("Total Room Pistons", f"{num_pistons:,}")
+        m2.metric("Active Forming Pistons", f"{under_part_count:,}", delta=f"{(under_part_count / num_pistons * 100):.1f}% of bed")
+        m3.metric("Highest Lift Needed", f"{float(np.max(piston_go_up)):,.4f} {work_unit}")
+        m4.metric("Max-Height Clipped", f"{int(np.sum(clipped_high)):,} pistons")
 
         e_kpi1, e_kpi2, e_kpi3 = st.columns(3)
-        e_kpi1.metric("الزمن التقديري للتشكيل", f"{est_form_time:.2f} ثانية")
-        e_kpi2.metric("معدل خطأ السطح (RMS)", f"{rms_error:.5f} {work_unit}")
-        e_kpi3.metric("أكبر فرق ارتفاع متجاور", f"{max_neighbor_jump:.4f} {work_unit}")
+        e_kpi1.metric("Est. Forming Time", f"{est_form_time:.2f} sec")
+        e_kpi2.metric("Surface RMS Error", f"{rms_error:.5f} {work_unit}")
+        e_kpi3.metric("Steepest Neighbor Jump", f"{max_neighbor_jump:.4f} {work_unit}")
 
         status_arr = np.where(
             outside_mask,
-            "خامل (خارج المجسم)",
-            np.where(clipped_high, "وصل للحد الأقصى", np.where(clipped_low, "عند الحد الأدنى", "يشكّل المجسم")),
+            "Idle (Outside Part)",
+            np.where(clipped_high, "Capped at Max Height", np.where(clipped_low, "At Min Height", "Forming Part")),
         )
 
-        go_up_col = f"مقدار الصعود ({work_unit})"
         df_pistons = pd.DataFrame(
             {
-                "رقم المكبس": piston_ids,
-                "الصف": grid_rows_idx,
-                "العمود": grid_cols_idx,
+                "Piston ID": piston_ids,
+                "Row": grid_rows_idx,
+                "Col": grid_cols_idx,
                 f"X ({work_unit})": np.round(flat_x, 4),
                 f"Y ({work_unit})": np.round(flat_y, 4),
-                f"ارتفاع السطح Z ({work_unit})": np.round(surface_z_filled, 5),
-                go_up_col: np.round(piston_go_up, 5),
-                "الحالة": status_arr,
+                f"Surface Z ({work_unit})": np.round(surface_z_filled, 5),
+                f"Go Up ({work_unit})": np.round(piston_go_up, 5),
+                "Status": status_arr,
             }
         )
 
         def format_machine_lines(sub_df: pd.DataFrame) -> str:
-            ids_s = sub_df["رقم المكبس"].values
-            ups_s = sub_df[go_up_col].values
+            ids_s = sub_df["Piston ID"].values
+            ups_s = sub_df[f"Go Up ({work_unit})"].values
             if code_style.startswith("P<id>"):
                 return "\n".join(f"P{pid}: {up:.5f} {work_unit}" for pid, up in zip(ids_s, ups_s))
             elif code_style.startswith("G0"):
@@ -1096,10 +1058,10 @@ with tab_pistons:
             else:
                 return "\n".join(f"{pid},{up:.5f}" for pid, up in zip(ids_s, ups_s))
 
-        # --- المحاكاة البصرية (مخطط الطاولة 2D + سرير المكابس 3D) ---
+        # --- Visual Simulators (2D CAD Footprint + 3D Piston Pin-Bed, NO Heatmap) ---
         v_col1, v_col2 = st.columns(2)
         with v_col1:
-            with st.expander("📐 مخطط طاولة الماكينة ثنائي الأبعاد وتوزيع المكابس", expanded=True):
+            with st.expander("📐 2D Machine Bed & Active Piston Layout", expanded=True):
                 step_2d_r = max(1, rows_count // 55)
                 step_2d_c = max(1, cols_count // 55)
                 sub_2d_up = full_grid_up[::step_2d_r, ::step_2d_c]
@@ -1117,7 +1079,7 @@ with tab_pistons:
                         y=sy_2d[idle_2d],
                         mode="markers",
                         marker=dict(size=3, color="#CBD5E1"),
-                        name="مكابس خاملة (0)",
+                        name="Idle Pistons (0)",
                         hoverinfo="skip",
                     )
                 )
@@ -1128,8 +1090,8 @@ with tab_pistons:
                         mode="markers",
                         marker=dict(size=4.5, color="#111827"),
                         customdata=sub_2d_up[active_2d],
-                        hovertemplate=f"X: %{{x:.2f}}<br>Y: %{{y:.2f}}<br>الصعود: %{{customdata:.3f}} {work_unit}<extra></extra>",
-                        name="مكابس نشطة",
+                        hovertemplate=f"X: %{{x:.2f}}<br>Y: %{{y:.2f}}<br>Go Up: %{{customdata:.3f}} {work_unit}<extra></extra>",
+                        name="Active Forming Pistons",
                     )
                 )
                 fig_layout.add_shape(
@@ -1143,15 +1105,15 @@ with tab_pistons:
                 fig_layout.update_layout(
                     height=390,
                     margin=dict(l=10, r=10, t=20, b=10),
-                    xaxis_title=f"X الطاولة ({work_unit})",
-                    yaxis_title=f"Y الطاولة ({work_unit})",
+                    xaxis_title=f"Bed X ({work_unit})",
+                    yaxis_title=f"Bed Y ({work_unit})",
                     yaxis_scaleanchor="x",
                     legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
                 )
-                st.plotly_chart(fig_layout, use_container_width=True)
+                st.plotly_chart(fig_layout, width="stretch")
 
         with v_col2:
-            with st.expander("🦾 محاكاة سرير المكابس ثلاثي الأبعاد (تدوير حر)", expanded=True):
+            with st.expander("🦾 3D Virtual Piston Pin-Bed (Free Orbit)", expanded=True):
                 step_r = max(1, rows_count // 45)
                 step_c = max(1, cols_count // 45)
                 sub_up = full_grid_up[::step_r, ::step_c]
@@ -1180,7 +1142,7 @@ with tab_pistons:
                         mode="lines",
                         line=dict(color="rgba(148, 163, 184, 0.5)", width=2),
                         hoverinfo="skip",
-                        name="أعمدة المكابس",
+                        name="Piston Shafts",
                     )
                 )
                 fig_pins.add_trace(
@@ -1196,8 +1158,8 @@ with tab_pistons:
                             line=dict(color="#0F172A", width=0.5),
                         ),
                         customdata=sub_up[valid_3d],
-                        hovertemplate=f"X: %{{x:.2f}}<br>Y: %{{y:.2f}}<br>الصعود: %{{customdata:.3f}} {work_unit}<extra></extra>",
-                        name="رؤوس المكابس",
+                        hovertemplate=f"X: %{{x:.2f}}<br>Y: %{{y:.2f}}<br>Go Up: %{{customdata:.3f}} {work_unit}<extra></extra>",
+                        name="Piston Heads",
                     )
                 )
                 fig_pins.update_layout(
@@ -1205,64 +1167,64 @@ with tab_pistons:
                     margin=dict(l=0, r=0, t=20, b=0),
                     scene=dict(
                         dragmode="orbit",
-                        xaxis_title=f"X الطاولة ({work_unit})",
-                        yaxis_title=f"Y الطاولة ({work_unit})",
+                        xaxis_title=f"Bed X ({work_unit})",
+                        yaxis_title=f"Bed Y ({work_unit})",
                         zaxis_title=f"Z ({work_unit})",
                         aspectmode="cube",
                     ),
                     showlegend=False,
                 )
-                st.plotly_chart(fig_pins, use_container_width=True, config={"scrollZoom": True})
+                st.plotly_chart(fig_pins, width="stretch", config={"scrollZoom": True})
 
-        st.markdown("### 🔍 البحث عن مكابس محددة ونسخ الكود")
+        st.markdown("### 🔍 Search Specific Pistons & Copy Snippet")
         s_col1, s_col2 = st.columns([3, 1])
         search_query = s_col1.text_input(
-            "أدخل رقم المكبس أو نطاقاً (أمثلة: `10` أو `10, 500, 9999` أو `100-125`)",
+            "Enter Piston ID(s) or range (examples: `10`, `10, 500, 9999`, or `100-125`)",
             value="",
-            placeholder="اكتب أرقام المكابس هنا...",
+            placeholder="Type piston number(s) here...",
         )
-        only_capped = s_col2.checkbox("إظهار المكابس التي وصلت للحد الأقصى فقط", value=False)
+        only_capped = s_col2.checkbox("Show only max-capped pistons", value=False)
 
         filtered_df = df_pistons
         if search_query.strip():
             target_ids = parse_piston_search(search_query)
-            filtered_df = filtered_df[filtered_df["رقم المكبس"].isin(target_ids)]
+            filtered_df = filtered_df[filtered_df["Piston ID"].isin(target_ids)]
         if only_capped:
-            filtered_df = filtered_df[filtered_df["الحالة"] == "وصل للحد الأقصى"]
+            filtered_df = filtered_df[filtered_df["Status"] == "Capped at Max Height"]
 
-        st.dataframe(filtered_df, use_container_width=True, height=280, hide_index=True)
+        st.dataframe(filtered_df, width="stretch", height=280, hide_index=True)
 
         if (search_query.strip() or only_capped) and len(filtered_df) > 0:
             preview_search = filtered_df.head(300)
-            st.caption(f"📋 انسخ كود المكابس المطابقة وعددها **{len(filtered_df):,}** (يتم عرض أول 300 سطر):")
+            st.caption(f"📋 Copy code for **{len(filtered_df):,}** matched piston(s) (showing up to 300 lines):")
             st.code(format_machine_lines(preview_search), language="text")
         elif search_query.strip() and len(filtered_df) == 0:
-            st.warning(f"لم يتم العثور على مكابس مطابقة لـ `{search_query}`. الأرقام المتاحة من `{start_id}` إلى `{start_id + num_pistons - 1}`.")
+            st.warning(f"No pistons matched `{search_query}`. Valid IDs are `{start_id}` to `{start_id + num_pistons - 1}`.")
 
-        st.markdown("### 📋 كود تشغيل الماكينة الكامل")
-        export_df = df_pistons[df_pistons[go_up_col] > 1e-9] if only_moving_code else df_pistons
+        st.markdown("### 📋 Machine Output Code")
+        export_df = df_pistons[df_pistons[f"Go Up ({work_unit})"] > 1e-9] if only_moving_code else df_pistons
         full_code = format_machine_lines(export_df)
 
         dl1, dl2 = st.columns(2)
         dl1.download_button(
-            label=f"⬇️ تحميل أوامر {len(export_df):,} مكبس (.txt)",
+            label=f"⬇️ Download {len(export_df):,} Piston Commands (.txt)",
             data=full_code,
             file_name=f"piston_commands_{len(export_df)}_{work_unit}.txt",
             mime="text/plain",
-            use_container_width=True,
+            width="stretch",
         )
         dl2.download_button(
-            label=f"⬇️ تحميل الجدول الكامل ({num_pistons:,} صف .csv)",
+            label=f"⬇️ Download Full Room Table ({num_pistons:,} rows .csv)",
             data=df_pistons.to_csv(index=False),
             file_name=f"piston_table_{num_pistons}_{work_unit}.csv",
             mime="text/csv",
-            use_container_width=True,
+            width="stretch",
         )
 
         if len(export_df) > 300:
             st.caption(
-                f"يتم عرض أول **300** أمر من أصل **{len(export_df):,}** للحفاظ على سرعة المتصفح "
-                f"(استخدم زر التحميل بالأعلى للحصول على الملف كاملاً):"
+                f"Showing first **300** of **{len(export_df):,}** commands below so your browser stays fast "
+                f"(use the Download button above for the full file):"
             )
             st.code(format_machine_lines(export_df.head(300)), language="text")
         else:
