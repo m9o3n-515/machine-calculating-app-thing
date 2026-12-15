@@ -8,7 +8,7 @@ import plotly.graph_objects as go
 
 # --- Page Setup ---
 st.set_page_config(page_title="3D STL Surface & Piston Array Controller", layout="wide")
-st.title("🌊⚙️ 3D STL Surface Inspector & Piston Machine Controller")
+st.title(" 3D STL Surface Inspector & Piston Machine Controller ")
 
 # Unit conversion factors relative to 1 meter
 UNIT_TO_METERS = {
