@@ -50,6 +50,48 @@ def generate_demo_wavy_stl() -> mesh.Mesh:
     return mesh.Mesh(data)
 
 
+def transform_axes_and_rotation(
+    vectors: np.ndarray,
+    axis_map: tuple[str, str, str],
+    flips: tuple[bool, bool, bool],
+    rot_deg: tuple[float, float, float],
+) -> np.ndarray:
+    """Remaps/inverts coordinate axes (محاور) and rotates the STL mesh in 3D."""
+    idx_lookup = {"X": 0, "Y": 1, "Z": 2}
+    out = np.empty_like(vectors)
+
+    for out_i, (src_axis, do_flip) in enumerate(zip(axis_map, flips)):
+        comp = vectors[:, :, idx_lookup[src_axis]]
+        out[:, :, out_i] = -comp if do_flip else comp
+
+    rx, ry, rz = np.deg2rad(rot_deg)
+    if abs(rx) > 1e-9 or abs(ry) > 1e-9 or abs(rz) > 1e-9:
+        center = out.reshape(-1, 3).mean(axis=0)
+        shifted = out - center
+
+        cx, sx = np.cos(rx), np.sin(rx)
+        cy, sy = np.cos(ry), np.sin(ry)
+        cz, sz = np.cos(rz), np.sin(rz)
+
+        mat_x = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]])
+        mat_y = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]])
+        mat_z = np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]])
+
+        rot_mat = mat_z @ mat_y @ mat_x
+        out = (shifted @ rot_mat.T) + center
+
+    return out
+
+
+def compute_unit_normals(vectors: np.ndarray) -> np.ndarray:
+    """Recomputes unit face normals after any axis swap, flip, or rotation."""
+    v1 = vectors[:, 1] - vectors[:, 0]
+    v2 = vectors[:, 2] - vectors[:, 0]
+    cross_prod = np.cross(v1, v2)
+    norms = np.linalg.norm(cross_prod, axis=1, keepdims=True)
+    return np.divide(cross_prod, norms, out=np.zeros_like(cross_prod), where=norms > 1e-12)
+
+
 def calculate_surface_area(vectors: np.ndarray, normals: np.ndarray, top_surface_only: bool = False) -> float:
     """Calculates true 3D surface area from triangle vectors."""
     if top_surface_only:
@@ -189,44 +231,111 @@ def parse_piston_search(search_str: str) -> set:
 
 
 # --- Session State Init ---
-if "custom_points" not in st.session_state:
-    st.session_state["custom_points"] = []
-if "selected_point" not in st.session_state:
-    st.session_state["selected_point"] = None
+DEFAULT_STATES = {
+    "custom_points": [],
+    "selected_point": None,
+    "ax_x": "X",
+    "ax_y": "Y",
+    "ax_z": "Z",
+    "flip_x": False,
+    "flip_y": False,
+    "flip_z": False,
+    "rot_x": 0.0,
+    "rot_y": 0.0,
+    "rot_z": 0.0,
+    "shift_x": 0.0,
+    "shift_y": 0.0,
+    "shift_z": 0.0,
+}
+for k, v in DEFAULT_STATES.items():
+    if k not in st.session_state:
+        st.session_state[k] = v
+
+
+# --- Callbacks for Axes & Position Snapping ---
+def reset_axes_cb():
+    st.session_state["ax_x"] = "X"
+    st.session_state["ax_y"] = "Y"
+    st.session_state["ax_z"] = "Z"
+    st.session_state["flip_x"] = False
+    st.session_state["flip_y"] = False
+    st.session_state["flip_z"] = False
+    st.session_state["rot_x"] = 0.0
+    st.session_state["rot_y"] = 0.0
+    st.session_state["rot_z"] = 0.0
+
+
+def swap_yz_cb():
+    st.session_state["ax_x"] = "X"
+    st.session_state["ax_y"] = "Z"
+    st.session_state["ax_z"] = "Y"
+
+
+def flip_z_cb():
+    st.session_state["flip_z"] = not st.session_state["flip_z"]
+
+
+def snap_min_axis_cb(axis_key: str, current_min: float):
+    st.session_state[axis_key] = round(-current_min, 5)
+
+
+def zero_all_axes_cb(cur_min_x: float, cur_min_y: float, cur_min_z: float):
+    st.session_state["shift_x"] = round(-cur_min_x, 5)
+    st.session_state["shift_y"] = round(-cur_min_y, 5)
+    st.session_state["shift_z"] = round(-cur_min_z, 5)
+
+
+def reset_shift_cb():
+    st.session_state["shift_x"] = 0.0
+    st.session_state["shift_y"] = 0.0
+    st.session_state["shift_z"] = 0.0
+
 
 # --- Sidebar Controls ---
 with st.sidebar:
     st.header("📂 1. Load Part / Surface (.STL)")
     uploaded_file = st.file_uploader("Upload an .STL file (e.g. car bumper)", type=["stl"])
 
-    st.header("📏 2. Units & Part Size")
+    st.header("📏 2. Units")
     unit_options = ["nm", "mm", "cm", "m"]
     stl_unit = st.selectbox("STL File Units (Input)", unit_options, index=1)
     work_unit = st.selectbox("Display & Machine Units (Output)", unit_options, index=1)
 
-    custom_scale_on = st.checkbox(
-        "Resize STL Part Dimensions",
-        value=False,
-        help="Scale the STL object itself (e.g. set a car bumper to 1,800 × 600 × 450 mm).",
-    )
+    # --- 3. Axes Orientation (محاور) ---
+    with st.expander("🧭 3. Axes Orientation (تغيير المحاور)", expanded=True):
+        st.caption("Remap, flip, or rotate which STL axis acts as X, Y, and Z (Height):")
+        a1, a2, a3 = st.columns(3)
+        ax_x = a1.selectbox("New X", ["X", "Y", "Z"], key="ax_x")
+        ax_y = a2.selectbox("New Y", ["X", "Y", "Z"], key="ax_y")
+        ax_z = a3.selectbox("New Z (Up)", ["X", "Y", "Z"], key="ax_z")
 
-    st.header("📐 3. Area, Camera & Ground")
-    true_aspect = st.checkbox(
-        "True 1:1 physical 3D proportions",
-        value=False,
-        help="Keep OFF so the object stays nicely framed in 3D at any size.",
-    )
-    top_only = st.checkbox(
-        "Top surface area only (upward faces)",
-        value=False,
-        help="Turn ON if your STL is a solid block and you only want the top surface area.",
-    )
-    ground_mode = st.radio(
-        "Where is the ground?",
-        ["Z = 0 (Standard origin)", "Lowest point of STL", "Custom Z height"],
-    )
+        f1, f2, f3 = st.columns(3)
+        flip_x = f1.checkbox("Flip -X", key="flip_x")
+        flip_y = f2.checkbox("Flip -Y", key="flip_y")
+        flip_z = f3.checkbox("Flip -Z", key="flip_z")
 
-# --- Load Mesh & Scale to Chosen Display/Machine Unit ---
+        q1, q2, q3 = st.columns(3)
+        q1.button("Swap Y↔Z", on_click=swap_yz_cb, use_container_width=True)
+        q2.button("Flip ±Z", on_click=flip_z_cb, use_container_width=True)
+        q3.button("Reset", on_click=reset_axes_cb, use_container_width=True)
+
+        r1, r2, r3 = st.columns(3)
+        rot_x = r1.number_input("Rot X°", step=15.0, format="%.1f", key="rot_x")
+        rot_y = r2.number_input("Rot Y°", step=15.0, format="%.1f", key="rot_y")
+        rot_z = r3.number_input("Rot Z°", step=15.0, format="%.1f", key="rot_z")
+
+        if len({ax_x, ax_y, ax_z}) < 3:
+            st.warning("⚠️ You mapped two axes to the same source axis—the model will look flat!")
+
+    # --- 4. Scale / Resize Dimensions ---
+    with st.expander("📐 4. Resize Part Dimensions", expanded=False):
+        custom_scale_on = st.checkbox(
+            "Enable Custom X / Y / Z Size",
+            value=False,
+            help="Stretch the STL object to fit exact physical X, Y, Z dimensions.",
+        )
+
+# --- Load Mesh & Convert Units ---
 if uploaded_file is not None:
     if st.session_state.get("last_file") != uploaded_file.name:
         st.session_state["last_file"] = uploaded_file.name
@@ -243,18 +352,23 @@ if uploaded_file is not None:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
 else:
-    st.info("👋 Showing built-in **wavy demo surface**. Upload your own `.stl` (like a car bumper) in the sidebar anytime!")
+    st.info("👋 Showing built-in **wavy demo surface**. Upload your own `.stl` (like your 2024 Camry bumper) in the sidebar!")
     raw_mesh = generate_demo_wavy_stl()
 
-# Convert all STL coordinates into `work_unit`
+# Step A: Convert to work_unit + Apply Axes (محاور) & Rotation
 vectors_unit = convert_units(raw_mesh.vectors.astype(float), stl_unit, work_unit)
-normals = raw_mesh.normals.copy()
+vectors_unit = transform_axes_and_rotation(
+    vectors_unit,
+    axis_map=(ax_x, ax_y, ax_z),
+    flips=(flip_x, flip_y, flip_z),
+    rot_deg=(rot_x, rot_y, rot_z),
+)
 
+# Step B: Optional Dimension Resize
 raw_min_x, raw_max_x = float(np.min(vectors_unit[:, :, 0])), float(np.max(vectors_unit[:, :, 0]))
 raw_min_y, raw_max_y = float(np.min(vectors_unit[:, :, 1])), float(np.max(vectors_unit[:, :, 1]))
 raw_min_z, raw_max_z = float(np.min(vectors_unit[:, :, 2])), float(np.max(vectors_unit[:, :, 2]))
 
-# Optional Part Dimension Resizer
 if custom_scale_on:
     with st.sidebar:
         target_len_x = st.number_input(
@@ -263,21 +377,89 @@ if custom_scale_on:
         target_len_y = st.number_input(
             f"Part Depth Y ({work_unit})", min_value=0.0001, value=max(raw_max_y - raw_min_y, 1.0), format="%.4f"
         )
-        target_max_z = st.number_input(
-            f"Part Peak Height Z ({work_unit})", min_value=0.0001, value=max(raw_max_z, 1.0), format="%.4f"
+        target_span_z = st.number_input(
+            f"Part Height Span Z ({work_unit})", min_value=0.0001, value=max(raw_max_z - raw_min_z, 1.0), format="%.4f"
         )
 
-    cur_span_x = max(raw_max_x - raw_min_x, 1e-12)
-    cur_span_y = max(raw_max_y - raw_min_y, 1e-12)
-    cur_top_z = max(raw_max_z, 1e-12)
+    sx = target_len_x / max(raw_max_x - raw_min_x, 1e-12)
+    sy = target_len_y / max(raw_max_y - raw_min_y, 1e-12)
+    sz = target_span_z / max(raw_max_z - raw_min_z, 1e-12)
 
-    sx = target_len_x / cur_span_x
-    sy = target_len_y / cur_span_y
-    sz = target_max_z / cur_top_z
+    vectors_unit[:, :, 0] = raw_min_x + (vectors_unit[:, :, 0] - raw_min_x) * sx
+    vectors_unit[:, :, 1] = raw_min_y + (vectors_unit[:, :, 1] - raw_min_y) * sy
+    vectors_unit[:, :, 2] = raw_min_z + (vectors_unit[:, :, 2] - raw_min_z) * sz
 
-    vectors_unit[:, :, 0] = (vectors_unit[:, :, 0] - raw_min_x) * sx
-    vectors_unit[:, :, 1] = (vectors_unit[:, :, 1] - raw_min_y) * sy
-    vectors_unit[:, :, 2] = vectors_unit[:, :, 2] * sz
+# Pre-shift bounds (so Snap to 0 buttons know the exact current tip positions!)
+pre_min_x, pre_max_x = float(np.min(vectors_unit[:, :, 0])), float(np.max(vectors_unit[:, :, 0]))
+pre_min_y, pre_max_y = float(np.min(vectors_unit[:, :, 1])), float(np.max(vectors_unit[:, :, 1]))
+pre_min_z, pre_max_z = float(np.min(vectors_unit[:, :, 2])), float(np.max(vectors_unit[:, :, 2]))
+
+# --- 5. Move / Shift STL Position (e.g. Move tip from X=9 to X=0) ---
+with st.sidebar:
+    with st.expander("🚚 5. Move STL Position (ΔX, ΔY, ΔZ)", expanded=True):
+        st.caption(
+            f"Before move: X starts at `{pre_min_x:.3f}`, Y at `{pre_min_y:.3f}`, Z at `{pre_min_z:.3f}` {work_unit}"
+        )
+        s1, s2, s3 = st.columns(3)
+        shift_x = s1.number_input(f"Move ΔX", step=1.0, format="%.4f", key="shift_x")
+        shift_y = s2.number_input(f"Move ΔY", step=1.0, format="%.4f", key="shift_y")
+        shift_z = s3.number_input(f"Move ΔZ", step=1.0, format="%.4f", key="shift_z")
+
+        b_x, b_y, b_z = st.columns(3)
+        b_x.button(
+            "Min X → 0",
+            on_click=snap_min_axis_cb,
+            args=("shift_x", pre_min_x),
+            use_container_width=True,
+            help=f"Moves lowest X tip from {pre_min_x:.3f} straight to 0",
+        )
+        b_y.button(
+            "Min Y → 0",
+            on_click=snap_min_axis_cb,
+            args=("shift_y", pre_min_y),
+            use_container_width=True,
+            help=f"Moves lowest Y tip from {pre_min_y:.3f} straight to 0",
+        )
+        b_z.button(
+            "Min Z → 0",
+            on_click=snap_min_axis_cb,
+            args=("shift_z", pre_min_z),
+            use_container_width=True,
+            help=f"Moves lowest Z tip from {pre_min_z:.3f} straight to 0",
+        )
+
+        z1, z2 = st.columns(2)
+        z1.button(
+            "🎯 Zero All (0,0,0)",
+            on_click=zero_all_axes_cb,
+            args=(pre_min_x, pre_min_y, pre_min_z),
+            use_container_width=True,
+        )
+        z2.button("Reset Move", on_click=reset_shift_cb, use_container_width=True)
+
+    st.header("👁️ 6. View, Area & Ground")
+    true_aspect = st.checkbox(
+        "True 1:1 physical 3D proportions",
+        value=False,
+        help="Keep OFF so the object stays nicely framed in 3D at any size.",
+    )
+    show_axes_triad = st.checkbox("Show 3D Axes Arrows (محاور X, Y, Z)", value=True)
+    top_only = st.checkbox(
+        "Top surface area only (+Z faces)",
+        value=False,
+        help="Turn ON if your STL is a solid block and you only want upward-facing triangles.",
+    )
+    ground_mode = st.radio(
+        "Where is the ground?",
+        ["Z = 0 (Standard origin)", "Lowest point of STL", "Custom Z height"],
+    )
+
+# Step C: Apply Translation Shift (ΔX, ΔY, ΔZ)
+vectors_unit[:, :, 0] += shift_x
+vectors_unit[:, :, 1] += shift_y
+vectors_unit[:, :, 2] += shift_z
+
+normals = compute_unit_normals(vectors_unit)
 
 min_x, max_x = float(np.min(vectors_unit[:, :, 0])), float(np.max(vectors_unit[:, :, 0]))
 min_y, max_y = float(np.min(vectors_unit[:, :, 1])), float(np.max(vectors_unit[:, :, 1]))
@@ -295,16 +477,16 @@ else:
 total_area = calculate_surface_area(vectors_unit, normals, top_surface_only=top_only)
 
 # --- Two Main Tabs ---
-tab_inspector, tab_pistons = st.tabs(["🌊 3D Surface & Custom X/Y/Z Inspector", "🏭 Room-Sized Piston Machine & Code"])
+tab_inspector, tab_pistons = st.tabs(["🌊 3D Surface, Inside View & Custom X/Y/Z", "🏭 Room-Sized Piston Machine & Code"])
 
 # ==============================================================================
-# TAB 1: 3D SURFACE & CUSTOM X, Y, Z POINTS
+# TAB 1: 3D SURFACE, CAMERA POSITIONS & CUSTOM X, Y, Z POINTS
 # ==============================================================================
 with tab_inspector:
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Total Surface Area", f"{total_area:,.3f} {work_unit}²")
-    col2.metric("Part Size (X × Y)", f"{part_size_x:,.2f} × {part_size_y:,.2f} {work_unit}")
-    col3.metric("Surface Z Range", f"{min_z:,.2f} → {max_z:,.2f} {work_unit}")
+    col2.metric("X Bounds (Tip → Tip)", f"{min_x:,.2f} → {max_x:,.2f} {work_unit}")
+    col3.metric("Y / Z Bounds", f"Y: {min_y:,.1f}→{max_y:,.1f} | Z: {min_z:,.1f}→{max_z:,.1f}")
 
     selected_pt = st.session_state.get("selected_point")
     if selected_pt is not None:
@@ -317,7 +499,34 @@ with tab_inspector:
     else:
         col4.metric("🎯 Height to Ground", "Click surface or plot X/Y/Z 👇")
 
-    with st.expander("📍 Add Custom (X, Y, Z) Points & Measure Height to Ground", expanded=True):
+    # --- Camera Position & Inside Inspection Bar ---
+    cam_col1, cam_col2, cam_col3 = st.columns([2.6, 1.0, 0.8])
+    cam_preset = cam_col1.radio(
+        "🎥 Camera Position (Inspect Outside or Inside Cavity)",
+        [
+            "3D Isometric",
+            "🔍 Inside / Concave View",
+            "⬇️ Bottom / Underside",
+            "⬆️ Top View",
+            "🚗 Front View",
+            "📐 Side View",
+        ],
+        horizontal=True,
+    )
+    surface_opacity = cam_col2.slider("Surface Opacity (X-Ray)", min_value=0.15, max_value=1.0, value=0.90, step=0.05)
+    show_wireframe = cam_col3.checkbox("Wireframe", value=False, help="Show triangle mesh edges")
+
+    CAMERA_VIEWS = {
+        "3D Isometric": dict(eye=dict(x=1.45, y=-1.45, z=1.15), up=dict(x=0, y=0, z=1)),
+        "🔍 Inside / Concave View": dict(eye=dict(x=0.0, y=-1.35, z=-1.35), up=dict(x=0, y=0, z=1)),
+        "⬇️ Bottom / Underside": dict(eye=dict(x=0.0, y=0.01, z=-2.15), up=dict(x=0, y=1, z=0)),
+        "⬆️ Top View": dict(eye=dict(x=0.0, y=-0.01, z=2.15), up=dict(x=0, y=1, z=0)),
+        "🚗 Front View": dict(eye=dict(x=0.0, y=-2.1, z=0.25), up=dict(x=0, y=0, z=1)),
+        "📐 Side View": dict(eye=dict(x=2.15, y=0.0, z=0.2), up=dict(x=0, y=0, z=1)),
+    }
+
+    # --- Custom X, Y, Z Point Input Section ---
+    with st.expander("📍 Add Custom (X, Y, Z) Points & Measure Height to Ground", expanded=False):
         c1, c2, c3, c4, c5 = st.columns([1.2, 1.2, 1.2, 1.6, 1.2])
         in_x = c1.number_input(f"Custom X ({work_unit})", value=round((min_x + max_x) / 2, 4), format="%.4f")
         in_y = c2.number_input(f"Custom Y ({work_unit})", value=round((min_y + max_y) / 2, 4), format="%.4f")
@@ -365,6 +574,7 @@ with tab_inspector:
                 st.session_state["custom_points"] = []
                 st.rerun()
 
+    # --- Build 3D Interactive Plot ---
     click_pts = get_clickable_points(vectors_unit)
     heights_to_ground = np.abs(click_pts[:, 2] - ground_z)
 
@@ -374,6 +584,8 @@ with tab_inspector:
     k_idx = i_idx + 2
 
     fig = go.Figure()
+
+    # 1. Smooth Surface Mesh (with double-sided lighting so inside view looks crisp)
     fig.add_trace(
         go.Mesh3d(
             x=verts[:, 0],
@@ -384,13 +596,36 @@ with tab_inspector:
             k=k_idx,
             intensity=verts[:, 2],
             colorscale="Viridis",
-            opacity=0.88,
+            opacity=surface_opacity,
+            flatshading=False,
+            lighting=dict(ambient=0.55, diffuse=0.85, specular=0.25, roughness=0.5),
             showscale=True,
             colorbar=dict(title=f"Z ({work_unit})"),
             hoverinfo="skip",
             name="STL Surface",
         )
     )
+
+    # Optional Wireframe Overlay (subsampled if huge so browser stays fast)
+    if show_wireframe:
+        step_tri = max(1, len(vectors_unit) // 4000)
+        sub_tris = vectors_unit[::step_tri]
+        wx = np.column_stack([sub_tris[:, 0, 0], sub_tris[:, 1, 0], sub_tris[:, 2, 0], sub_tris[:, 0, 0], np.full(len(sub_tris), np.nan)]).ravel()
+        wy = np.column_stack([sub_tris[:, 0, 1], sub_tris[:, 1, 1], sub_tris[:, 2, 1], sub_tris[:, 0, 1], np.full(len(sub_tris), np.nan)]).ravel()
+        wz = np.column_stack([sub_tris[:, 0, 2], sub_tris[:, 1, 2], sub_tris[:, 2, 2], sub_tris[:, 0, 2], np.full(len(sub_tris), np.nan)]).ravel()
+        fig.add_trace(
+            go.Scatter3d(
+                x=wx,
+                y=wy,
+                z=wz,
+                mode="lines",
+                line=dict(color="rgba(30, 30, 30, 0.35)", width=1),
+                hoverinfo="skip",
+                name="Wireframe",
+            )
+        )
+
+    # 2. Clickable Points Layer
     fig.add_trace(
         go.Scatter3d(
             x=click_pts[:, 0],
@@ -409,6 +644,31 @@ with tab_inspector:
         )
     )
 
+    # 3. Visual 3D Coordinate Axes Triad (محاور) at Origin (0,0,0)
+    if show_axes_triad:
+        axis_len = max(part_size_x, part_size_y, max_z - min_z, 1.0) * 0.25
+        axes_specs = [
+            ("X Axis", [0, axis_len], [0, 0], [0, 0], "red"),
+            ("Y Axis", [0, 0], [0, axis_len], [0, 0], "limegreen"),
+            ("Z Axis", [0, 0], [0, 0], [0, axis_len], "dodgerblue"),
+        ]
+        for ax_label, ax_xs, ax_ys, ax_zs, ax_color in axes_specs:
+            fig.add_trace(
+                go.Scatter3d(
+                    x=ax_xs,
+                    y=ax_ys,
+                    z=ax_zs,
+                    mode="lines+text",
+                    line=dict(color=ax_color, width=6),
+                    text=["", f"+{ax_label[0]}"],
+                    textposition="top center",
+                    textfont=dict(color=ax_color, size=13),
+                    hoverinfo="skip",
+                    name=ax_label,
+                )
+            )
+
+    # 4. Plot All Custom X, Y, Z Points + Drop Lines
     for idx_cp, cp in enumerate(st.session_state["custom_points"], start=1):
         cx, cy, cz = cp["X"], cp["Y"], cp["Z"]
         fig.add_trace(
@@ -423,6 +683,7 @@ with tab_inspector:
             )
         )
 
+    # 5. Highlight Active Clicked / Selected Point
     if selected_pt is not None:
         px, py, pz = selected_pt
         fig.add_trace(
@@ -448,7 +709,7 @@ with tab_inspector:
         )
 
     fig.update_layout(
-        height=620,
+        height=640,
         margin=dict(l=0, r=0, t=20, b=0),
         scene=dict(
             xaxis_title=f"X ({work_unit})",
@@ -456,6 +717,7 @@ with tab_inspector:
             zaxis_title=f"Z ({work_unit})",
             aspectmode="data" if true_aspect else "cube",
         ),
+        scene_camera=CAMERA_VIEWS[cam_preset],
         legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
     )
 
@@ -464,7 +726,7 @@ with tab_inspector:
         use_container_width=True,
         on_select="rerun",
         selection_mode="points",
-        key="stl_3d_viewer",
+        key=f"stl_3d_viewer_{cam_preset}",
     )
 
     if event and event.selection and event.selection.points:
@@ -485,10 +747,9 @@ with tab_inspector:
 with tab_pistons:
     st.subheader("🏭 Room-Sized Machine Bed & Part Forming Setup")
     st.caption(
-        f"Define your physical machine bed (e.g. a 4,000 × 3,000 mm room-sized press) and place your part (e.g. a car bumper) on top of it."
+        f"Uses your current transformed/moved STL coordinates (`X: {min_x:.2f}→{max_x:.2f}`, `Y: {min_y:.2f}→{max_y:.2f} {work_unit}`)."
     )
 
-    # --- 1. Machine Bed Size vs Part Placement ---
     bed_col1, bed_col2 = st.columns([1.4, 2.6])
     bed_mode = bed_col1.radio(
         "Machine Bed Footprint",
@@ -496,12 +757,11 @@ with tab_pistons:
             "Room-Sized / Custom Machine Bed",
             "Auto-Fit Bed to STL Part",
         ],
-        help="Use 'Room-Sized / Custom Machine Bed' when your machine is bigger than the car bumper sitting on it.",
     )
 
     if bed_mode == "Room-Sized / Custom Machine Bed":
-        default_bed_x = round(max(float(convert_units(4000.0, "mm", work_unit)), part_size_x * 1.5), 4)
-        default_bed_y = round(max(float(convert_units(3000.0, "mm", work_unit)), part_size_y * 1.5), 4)
+        default_bed_x = round(max(float(convert_units(4000.0, "mm", work_unit)), max_x + 200.0, part_size_x * 1.5), 4)
+        default_bed_y = round(max(float(convert_units(3000.0, "mm", work_unit)), max_y + 200.0, part_size_y * 1.5), 4)
 
         b1, b2, b3 = bed_col2.columns(3)
         bed_width_x = b1.number_input(
@@ -518,42 +778,43 @@ with tab_pistons:
             format="%.3f",
             key=f"bed_y_{work_unit}",
         )
-        place_mode = b3.selectbox("Part Position on Bed", ["Center on Bed", "Custom X / Y Offset"])
+        place_mode = b3.selectbox(
+            "Part Position on Bed",
+            [
+                "Keep STL's Exact (X, Y) Coordinates",
+                "Center on Bed",
+                "Custom X / Y Offset",
+            ],
+        )
 
         bed_min_x, bed_max_x = 0.0, bed_width_x
         bed_min_y, bed_max_y = 0.0, bed_depth_y
 
-        if place_mode == "Center on Bed":
-            shift_x = ((bed_width_x - part_size_x) / 2.0) - min_x
-            shift_y = ((bed_depth_y - part_size_y) / 2.0) - min_y
+        if place_mode == "Keep STL's Exact (X, Y) Coordinates":
+            bed_shift_x, bed_shift_y = 0.0, 0.0
+        elif place_mode == "Center on Bed":
+            bed_shift_x = ((bed_width_x - part_size_x) / 2.0) - min_x
+            bed_shift_y = ((bed_depth_y - part_size_y) / 2.0) - min_y
         else:
             o1, o2 = bed_col2.columns(2)
             offset_x = o1.number_input(f"Part Start X on Bed ({work_unit})", value=round(max((bed_width_x - part_size_x) / 2.0, 0.0), 3))
             offset_y = o2.number_input(f"Part Start Y on Bed ({work_unit})", value=round(max((bed_depth_y - part_size_y) / 2.0, 0.0), 3))
-            shift_x = offset_x - min_x
-            shift_y = offset_y - min_y
-
-        if part_size_x > bed_width_x or part_size_y > bed_depth_y:
-            st.warning(
-                f"⚠️ Your part ({part_size_x:,.2f} × {part_size_y:,.2f} {work_unit}) is larger than your machine bed "
-                f"({bed_width_x:,.2f} × {bed_depth_y:,.2f} {work_unit}) — parts hanging over the edge won't be supported!"
-            )
+            bed_shift_x = offset_x - min_x
+            bed_shift_y = offset_y - min_y
     else:
         bed_min_x, bed_max_x = min_x, max_x
         bed_min_y, bed_max_y = min_y, max_y
         bed_width_x = part_size_x
         bed_depth_y = part_size_y
-        shift_x, shift_y = 0.0, 0.0
+        bed_shift_x, bed_shift_y = 0.0, 0.0
         bed_col2.info(f"Machine bed matches STL part exactly: **{bed_width_x:,.3f} × {bed_depth_y:,.3f} {work_unit}**")
 
-    # Shift STL vectors into Machine Bed coordinates for sampling
     bed_vectors = vectors_unit.copy()
-    bed_vectors[:, :, 0] += shift_x
-    bed_vectors[:, :, 1] += shift_y
-    part_bed_min_x, part_bed_max_x = min_x + shift_x, max_x + shift_x
-    part_bed_min_y, part_bed_max_y = min_y + shift_y, max_y + shift_y
+    bed_vectors[:, :, 0] += bed_shift_x
+    bed_vectors[:, :, 1] += bed_shift_y
+    part_bed_min_x, part_bed_max_x = min_x + bed_shift_x, max_x + bed_shift_x
+    part_bed_min_y, part_bed_max_y = min_y + bed_shift_y, max_y + bed_shift_y
 
-    # --- 2. Piston Count / Spacing & Stroke Limits ---
     st.markdown("#### 🔩 Piston Density & Stroke Limits")
     d_mode_col, d_cfg_col = st.columns([1.4, 2.6])
     density_mode = d_mode_col.radio(
@@ -562,7 +823,6 @@ with tab_pistons:
             "By Piston Spacing / Pitch (Real Machine)",
             "By Total Number of Pistons",
         ],
-        help="In a real machine, pistons are spaced at a fixed pitch (e.g. every 10 mm across the room).",
     )
 
     if density_mode == "By Piston Spacing / Pitch (Real Machine)":
@@ -608,26 +868,18 @@ with tab_pistons:
         st.stop()
 
     p1, p2, p3, p4 = st.columns(4)
-    start_id = int(
-        p1.number_input(
-            "Starting Piston ID",
-            min_value=0,
-            max_value=10000000,
-            value=1,
-            step=1,
-        )
-    )
+    start_id = int(p1.number_input("Starting Piston ID", min_value=0, max_value=10000000, value=1, step=1))
     piston_min_h = p2.number_input(
         f"Piston Lowest Height ({work_unit})",
         value=round(min_z, 4),
         format="%.4f",
-        key=f"pmin_{work_unit}_{custom_scale_on}",
+        key=f"pmin_{work_unit}_{custom_scale_on}_{flip_z}",
     )
     piston_max_h = p3.number_input(
         f"Piston Max Stroke Height ({work_unit})",
         value=round(max_z, 4),
         format="%.4f",
-        key=f"pmax_{work_unit}_{custom_scale_on}",
+        key=f"pmax_{work_unit}_{custom_scale_on}_{flip_z}",
     )
     step_resolution = p4.number_input(
         f"Motor Step Resolution ({work_unit}, 0 = exact)",
@@ -655,7 +907,6 @@ with tab_pistons:
     only_moving_code = e3.checkbox(
         "Only export moving pistons (Go Up > 0)",
         value=True,
-        help="On a room-sized machine, skip the thousands of idle pistons around the car bumper!",
     )
 
     if piston_max_h < piston_min_h:
@@ -671,7 +922,6 @@ with tab_pistons:
         grid_cols_idx = (np.arange(num_pistons) % cols_count) + 1
         piston_ids = np.arange(start_id, start_id + num_pistons)
 
-        # Sample STL surface height at every piston's (X, Y) on the machine bed
         raw_surface_z = sample_surface_z(bed_vectors, np.column_stack([flat_x, flat_y]))
         outside_mask = np.isnan(raw_surface_z)
         surface_z_filled = np.where(outside_mask, piston_min_h, raw_surface_z)
@@ -683,9 +933,7 @@ with tab_pistons:
             piston_go_up = np.round(piston_go_up / step_resolution) * step_resolution
             piston_go_up = np.clip(piston_go_up, 0.0, piston_max_h - piston_min_h)
 
-        # Engineering & Critical-Thinking Metrics
         under_part_count = int(np.sum(~outside_mask))
-        moving_count = int(np.sum(piston_go_up > 1e-9))
         clipped_high = surface_z_filled > piston_max_h
         clipped_low = (~outside_mask) & (surface_z_filled < piston_min_h)
 
@@ -700,7 +948,6 @@ with tab_pistons:
         dx_jump = float(np.nanmax(np.abs(np.diff(full_grid_up, axis=1)))) if cols_count > 1 else 0.0
         max_neighbor_jump = max(dx_jump, dy_jump)
 
-        # Summary KPIs
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("Total Room Pistons", f"{num_pistons:,}")
         m2.metric("Active Forming Pistons", f"{under_part_count:,}", delta=f"{(under_part_count / num_pistons * 100):.1f}% of bed")
@@ -743,7 +990,6 @@ with tab_pistons:
             else:
                 return "\n".join(f"{pid},{up:.5f}" for pid, up in zip(ids_s, ups_s))
 
-        # --- Visual Simulators (2D Room Bed Map + 3D Piston Bed) ---
         v_col1, v_col2 = st.columns(2)
         with v_col1:
             with st.expander("🗺️ 2D Room-Bed Heatmap (Dashed Box = Part)", expanded=True):
@@ -756,7 +1002,6 @@ with tab_pistons:
                         colorbar=dict(title=f"Go Up ({work_unit})"),
                     )
                 )
-                # Draw outline of the part (e.g. car bumper) sitting on the room bed
                 fig_heat.add_shape(
                     type="rect",
                     x0=part_bed_min_x,
@@ -833,7 +1078,6 @@ with tab_pistons:
                 )
                 st.plotly_chart(fig_pins, use_container_width=True)
 
-        # --- Search Specific Pistons ---
         st.markdown("### 🔍 Search Specific Pistons & Copy Snippet")
         s_col1, s_col2 = st.columns([3, 1])
         search_query = s_col1.text_input(
@@ -859,7 +1103,6 @@ with tab_pistons:
         elif search_query.strip() and len(filtered_df) == 0:
             st.warning(f"No pistons matched `{search_query}`. Valid IDs are `{start_id}` to `{start_id + num_pistons - 1}`.")
 
-        # --- Copy / Download Whole Machine Code ---
         st.markdown("### 📋 Machine Output Code")
         export_df = df_pistons[df_pistons[f"Go Up ({work_unit})"] > 1e-9] if only_moving_code else df_pistons
         full_code = format_machine_lines(export_df)
