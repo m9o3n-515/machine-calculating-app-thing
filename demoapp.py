@@ -8,7 +8,7 @@ import plotly.graph_objects as go
 
 # --- Page Setup ---
 st.set_page_config(page_title="3D STL Surface & Piston Array Controller", layout="wide")
-st.title(" 3D STL Surface Inspector & Piston Machine Controller ")
+st.title("🚗⚙️ 3D STL Surface Inspector & Piston Machine Controller")
 
 # Unit conversion factors relative to 1 meter
 UNIT_TO_METERS = {
@@ -92,6 +92,63 @@ def compute_unit_normals(vectors: np.ndarray) -> np.ndarray:
     return np.divide(cross_prod, norms, out=np.zeros_like(cross_prod), where=norms > 1e-12)
 
 
+def compute_realistic_vertex_colors(
+    vectors: np.ndarray,
+    normals: np.ndarray,
+    finish_mode: str,
+    body_hex: str = "#F4F6F9",
+    accent_hex: str = "#16181D",
+) -> np.ndarray:
+    """
+    Assigns realistic automotive/CAD colors to vertices without any heatmap:
+    - Detects recessed grilles/air intakes and outer side flanks -> painted black/accent
+    - Main sculpted exterior body -> painted crisp pearl white (or chosen body color)
+    """
+    n_tris = len(vectors)
+    verts = vectors.reshape(-1, 3)
+
+    if finish_mode == "Solid Pearl White":
+        return np.full(len(verts), "#F4F6F9", dtype=object)
+    if finish_mode == "Matte Black / Carbon":
+        return np.full(len(verts), "#1E2128", dtype=object)
+
+    vx, vy, vz = verts[:, 0], verts[:, 1], verts[:, 2]
+    min_x, max_x = float(np.min(vx)), float(np.max(vx))
+    min_y, max_y = float(np.min(vy)), float(np.max(vy))
+    min_z, max_z = float(np.min(vz)), float(np.max(vz))
+
+    span_x = max(max_x - min_x, 1e-9)
+    span_y = max(max_y - min_y, 1e-9)
+    span_z = max(max_z - min_z, 1e-9)
+    mid_x = 0.5 * (min_x + max_x)
+
+    # 1. Detect outer side flanks / wing tips & steep side-facing walls
+    tri_nx = np.repeat(np.abs(normals[:, 0]), 3)
+    outer_side_mask = (np.abs(vx - mid_x) > 0.435 * span_x) | (tri_nx > 0.68)
+
+    # 2. Detect recessed pockets (such as front lower grille and side air intakes)
+    grid_n = 28
+    gx_idx = np.clip(((vx - min_x) / span_x * (grid_n - 1)).astype(int), 0, grid_n - 1)
+    gy_idx = np.clip(((vy - min_y) / span_y * (grid_n - 1)).astype(int), 0, grid_n - 1)
+
+    cell_max_z = np.full((grid_n, grid_n), -np.inf)
+    np.maximum.at(cell_max_z, (gy_idx, gx_idx), vz)
+
+    # Smooth local upper envelope across 3x3 neighbor cells
+    padded = np.pad(cell_max_z, 1, mode="edge")
+    local_env = np.maximum.reduce([
+        padded[:-2, :-2], padded[:-2, 1:-1], padded[:-2, 2:],
+        padded[1:-1, :-2], padded[1:-1, 1:-1], padded[1:-1, 2:],
+        padded[2:, :-2], padded[2:, 1:-1], padded[2:, 2:],
+    ])
+    recess_depth = local_env[gy_idx, gx_idx] - vz
+    recess_mask = recess_depth > (0.065 * span_z)
+
+    dark_mask = outer_side_mask | recess_mask
+    colors = np.where(dark_mask, accent_hex, body_hex)
+    return colors
+
+
 def calculate_surface_area(vectors: np.ndarray, normals: np.ndarray, top_surface_only: bool = False) -> float:
     """Calculates true 3D surface area from triangle vectors."""
     if top_surface_only:
@@ -105,19 +162,6 @@ def calculate_surface_area(vectors: np.ndarray, normals: np.ndarray, top_surface
     v2 = vectors[:, 2] - vectors[:, 0]
     cross_prod = np.cross(v1, v2)
     return float(np.sum(0.5 * np.linalg.norm(cross_prod, axis=1)))
-
-
-def get_clickable_points(vectors: np.ndarray, max_points: int = 8000) -> np.ndarray:
-    """Extracts vertices + triangle centroids for smooth 3D click selection."""
-    vertices = vectors.reshape(-1, 3)
-    centroids = vectors.mean(axis=1)
-    combined = np.vstack([vertices, centroids])
-    unique_pts = np.unique(np.round(combined, decimals=5), axis=0)
-
-    if len(unique_pts) > max_points:
-        step = int(np.ceil(len(unique_pts) / max_points))
-        unique_pts = unique_pts[::step]
-    return unique_pts
 
 
 def sample_surface_z(vectors: np.ndarray, query_xy: np.ndarray, grid_res: int = 45) -> np.ndarray:
@@ -246,6 +290,8 @@ DEFAULT_STATES = {
     "shift_x": 0.0,
     "shift_y": 0.0,
     "shift_z": 0.0,
+    "cam_preset": "3D Isometric",
+    "cam_trigger": 0,
 }
 for k, v in DEFAULT_STATES.items():
     if k not in st.session_state:
@@ -291,6 +337,11 @@ def reset_shift_cb():
     st.session_state["shift_z"] = 0.0
 
 
+def set_camera_cb(preset_name: str):
+    st.session_state["cam_preset"] = preset_name
+    st.session_state["cam_trigger"] += 1
+
+
 # --- Sidebar Controls ---
 with st.sidebar:
     st.header("📂 1. Load Part / Surface (.STL)")
@@ -301,8 +352,27 @@ with st.sidebar:
     stl_unit = st.selectbox("STL File Units (Input)", unit_options, index=1)
     work_unit = st.selectbox("Display & Machine Units (Output)", unit_options, index=1)
 
-    # --- 3. Axes Orientation (محاور) ---
-    with st.expander("🧭 3. Axes Orientation (تغيير المحاور)", expanded=True):
+    # --- 3. Part Finish / Actual Surface Colors (No Heatmap) ---
+    with st.expander("🎨 3. Part Finish & Colors (No Heatmap)", expanded=True):
+        finish_mode = st.selectbox(
+            "Surface Finish",
+            [
+                "White Body + Black Grilles & Sides",
+                "Solid Pearl White",
+                "Matte Black / Carbon",
+                "Custom Two-Tone",
+            ],
+        )
+        if finish_mode == "Custom Two-Tone":
+            cc1, cc2 = st.columns(2)
+            body_color = cc1.color_picker("Main Body", "#F4F6F9")
+            accent_color = cc2.color_picker("Sides / Grilles", "#16181D")
+        else:
+            body_color = "#F4F6F9"
+            accent_color = "#16181D"
+
+    # --- 4. Axes Orientation (محاور) ---
+    with st.expander("🧭 4. Axes Orientation (تغيير المحاور)", expanded=False):
         st.caption("Remap, flip, or rotate which STL axis acts as X, Y, and Z (Height):")
         a1, a2, a3 = st.columns(3)
         ax_x = a1.selectbox("New X", ["X", "Y", "Z"], key="ax_x")
@@ -325,10 +395,10 @@ with st.sidebar:
         rot_z = r3.number_input("Rot Z°", step=15.0, format="%.1f", key="rot_z")
 
         if len({ax_x, ax_y, ax_z}) < 3:
-            st.warning("⚠️ You mapped two axes to the same source axis—the model will look flat!")
+            st.warning("⚠️ Two axes point to the same source axis—the model will look flat!")
 
-    # --- 4. Scale / Resize Dimensions ---
-    with st.expander("📐 4. Resize Part Dimensions", expanded=False):
+    # --- 5. Scale / Resize Dimensions ---
+    with st.expander("📐 5. Resize Part Dimensions", expanded=False):
         custom_scale_on = st.checkbox(
             "Enable Custom X / Y / Z Size",
             value=False,
@@ -352,7 +422,7 @@ if uploaded_file is not None:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
 else:
-    st.info("👋 Showing built-in **wavy demo surface**. Upload your own `.stl` (like your 2024 Camry bumper) in the sidebar!")
+    st.info("👋 Showing built-in **wavy demo surface**. Upload your `camry_2024_front_bumper.stl` in the sidebar!")
     raw_mesh = generate_demo_wavy_stl()
 
 # Step A: Convert to work_unit + Apply Axes (محاور) & Rotation
@@ -389,21 +459,20 @@ if custom_scale_on:
     vectors_unit[:, :, 1] = raw_min_y + (vectors_unit[:, :, 1] - raw_min_y) * sy
     vectors_unit[:, :, 2] = raw_min_z + (vectors_unit[:, :, 2] - raw_min_z) * sz
 
-# Pre-shift bounds (so Snap to 0 buttons know the exact current tip positions!)
 pre_min_x, pre_max_x = float(np.min(vectors_unit[:, :, 0])), float(np.max(vectors_unit[:, :, 0]))
 pre_min_y, pre_max_y = float(np.min(vectors_unit[:, :, 1])), float(np.max(vectors_unit[:, :, 1]))
 pre_min_z, pre_max_z = float(np.min(vectors_unit[:, :, 2])), float(np.max(vectors_unit[:, :, 2]))
 
-# --- 5. Move / Shift STL Position (e.g. Move tip from X=9 to X=0) ---
+# --- 6. Move / Shift STL Position (e.g. Move tip from X=9 to X=0) ---
 with st.sidebar:
-    with st.expander("🚚 5. Move STL Position (ΔX, ΔY, ΔZ)", expanded=True):
+    with st.expander("🚚 6. Move STL Position (ΔX, ΔY, ΔZ)", expanded=True):
         st.caption(
             f"Before move: X starts at `{pre_min_x:.3f}`, Y at `{pre_min_y:.3f}`, Z at `{pre_min_z:.3f}` {work_unit}"
         )
         s1, s2, s3 = st.columns(3)
-        shift_x = s1.number_input(f"Move ΔX", step=1.0, format="%.4f", key="shift_x")
-        shift_y = s2.number_input(f"Move ΔY", step=1.0, format="%.4f", key="shift_y")
-        shift_z = s3.number_input(f"Move ΔZ", step=1.0, format="%.4f", key="shift_z")
+        shift_x = s1.number_input("Move ΔX", step=1.0, format="%.4f", key="shift_x")
+        shift_y = s2.number_input("Move ΔY", step=1.0, format="%.4f", key="shift_y")
+        shift_z = s3.number_input("Move ΔZ", step=1.0, format="%.4f", key="shift_z")
 
         b_x, b_y, b_z = st.columns(3)
         b_x.button(
@@ -411,21 +480,18 @@ with st.sidebar:
             on_click=snap_min_axis_cb,
             args=("shift_x", pre_min_x),
             use_container_width=True,
-            help=f"Moves lowest X tip from {pre_min_x:.3f} straight to 0",
         )
         b_y.button(
             "Min Y → 0",
             on_click=snap_min_axis_cb,
             args=("shift_y", pre_min_y),
             use_container_width=True,
-            help=f"Moves lowest Y tip from {pre_min_y:.3f} straight to 0",
         )
         b_z.button(
             "Min Z → 0",
             on_click=snap_min_axis_cb,
             args=("shift_z", pre_min_z),
             use_container_width=True,
-            help=f"Moves lowest Z tip from {pre_min_z:.3f} straight to 0",
         )
 
         z1, z2 = st.columns(2)
@@ -437,11 +503,11 @@ with st.sidebar:
         )
         z2.button("Reset Move", on_click=reset_shift_cb, use_container_width=True)
 
-    st.header("👁️ 6. View, Area & Ground")
+    st.header("👁️ 7. View, Area & Ground")
     true_aspect = st.checkbox(
         "True 1:1 physical 3D proportions",
-        value=False,
-        help="Keep OFF so the object stays nicely framed in 3D at any size.",
+        value=True,
+        help="Shows true physical proportions of your bumper. Uncheck if extreme dimensions look thin.",
     )
     show_axes_triad = st.checkbox("Show 3D Axes Arrows (محاور X, Y, Z)", value=True)
     top_only = st.checkbox(
@@ -460,6 +526,9 @@ vectors_unit[:, :, 1] += shift_y
 vectors_unit[:, :, 2] += shift_z
 
 normals = compute_unit_normals(vectors_unit)
+vertex_colors = compute_realistic_vertex_colors(
+    vectors_unit, normals, finish_mode=finish_mode, body_hex=body_color, accent_hex=accent_color
+)
 
 min_x, max_x = float(np.min(vectors_unit[:, :, 0])), float(np.max(vectors_unit[:, :, 0]))
 min_y, max_y = float(np.min(vectors_unit[:, :, 1])), float(np.max(vectors_unit[:, :, 1]))
@@ -477,7 +546,7 @@ else:
 total_area = calculate_surface_area(vectors_unit, normals, top_surface_only=top_only)
 
 # --- Two Main Tabs ---
-tab_inspector, tab_pistons = st.tabs(["🌊 3D Surface, Inside View & Custom X/Y/Z", "🏭 Room-Sized Piston Machine & Code"])
+tab_inspector, tab_pistons = st.tabs(["🚗 3D Surface, Inside View & Custom X/Y/Z", "🏭 Room-Sized Piston Machine & Code"])
 
 # ==============================================================================
 # TAB 1: 3D SURFACE, CAMERA POSITIONS & CUSTOM X, Y, Z POINTS
@@ -497,32 +566,41 @@ with tab_inspector:
             delta=f"Z = {pz:,.3f} {work_unit}",
         )
     else:
-        col4.metric("🎯 Height to Ground", "Click surface or plot X/Y/Z 👇")
+        col4.metric("🎯 Height to Ground", "Hover anywhere on 3D model 👇")
 
-    # --- Camera Position & Inside Inspection Bar ---
-    cam_col1, cam_col2, cam_col3 = st.columns([2.6, 1.0, 0.8])
-    cam_preset = cam_col1.radio(
-        "🎥 Camera Position (Inspect Outside or Inside Cavity)",
+    # --- Camera Quick-Snap Buttons (One-Shot so they never lock your mouse!) ---
+    st.caption("🎥 **Quick Camera Angles** (or drag freely in 3D with left mouse button, right-click drag to pan, scroll to zoom):")
+    cam_cols = st.columns(6)
+    cam_buttons = [
+        ("🎥 3D Isometric", "3D Isometric"),
+        ("🔍 Inside Cavity", "Inside / Concave View"),
+        ("⬇️ Underside", "Bottom / Underside"),
+        ("⬆️ Top View", "Top View"),
+        ("🚗 Front View", "Front View"),
+        ("📐 Side View", "Side View"),
+    ]
+    for b_col, (b_label, b_key) in zip(cam_cols, cam_buttons):
+        b_col.button(b_label, on_click=set_camera_cb, args=(b_key,), use_container_width=True)
+
+    opt_c1, opt_c2, opt_c3 = st.columns([1.4, 1.0, 0.8])
+    interaction_mode = opt_c1.radio(
+        "Mouse Mode",
         [
-            "3D Isometric",
-            "🔍 Inside / Concave View",
-            "⬇️ Bottom / Underside",
-            "⬆️ Top View",
-            "🚗 Front View",
-            "📐 Side View",
+            "🔄 3D Free Orbit (Smooth Rotate & Zoom)",
+            "🎯 Click-to-Pin Laser Height",
         ],
         horizontal=True,
     )
-    surface_opacity = cam_col2.slider("Surface Opacity (X-Ray)", min_value=0.15, max_value=1.0, value=0.90, step=0.05)
-    show_wireframe = cam_col3.checkbox("Wireframe", value=False, help="Show triangle mesh edges")
+    surface_opacity = opt_c2.slider("Opacity (X-Ray Inside View)", min_value=0.20, max_value=1.0, value=1.0, step=0.05)
+    show_wireframe = opt_c3.checkbox("Wireframe", value=False)
 
     CAMERA_VIEWS = {
-        "3D Isometric": dict(eye=dict(x=1.45, y=-1.45, z=1.15), up=dict(x=0, y=0, z=1)),
-        "🔍 Inside / Concave View": dict(eye=dict(x=0.0, y=-1.35, z=-1.35), up=dict(x=0, y=0, z=1)),
-        "⬇️ Bottom / Underside": dict(eye=dict(x=0.0, y=0.01, z=-2.15), up=dict(x=0, y=1, z=0)),
-        "⬆️ Top View": dict(eye=dict(x=0.0, y=-0.01, z=2.15), up=dict(x=0, y=1, z=0)),
-        "🚗 Front View": dict(eye=dict(x=0.0, y=-2.1, z=0.25), up=dict(x=0, y=0, z=1)),
-        "📐 Side View": dict(eye=dict(x=2.15, y=0.0, z=0.2), up=dict(x=0, y=0, z=1)),
+        "3D Isometric": dict(eye=dict(x=1.45, y=-1.55, z=1.15), up=dict(x=0, y=0, z=1)),
+        "Inside / Concave View": dict(eye=dict(x=0.0, y=-1.25, z=-1.45), up=dict(x=0, y=0, z=1)),
+        "Bottom / Underside": dict(eye=dict(x=0.0, y=0.01, z=-2.2), up=dict(x=0, y=1, z=0)),
+        "Top View": dict(eye=dict(x=0.0, y=-0.01, z=2.2), up=dict(x=0, y=1, z=0)),
+        "Front View": dict(eye=dict(x=0.0, y=-2.2, z=0.2), up=dict(x=0, y=0, z=1)),
+        "Side View": dict(eye=dict(x=2.2, y=0.0, z=0.2), up=dict(x=0, y=0, z=1)),
     }
 
     # --- Custom X, Y, Z Point Input Section ---
@@ -574,18 +652,16 @@ with tab_inspector:
                 st.session_state["custom_points"] = []
                 st.rerun()
 
-    # --- Build 3D Interactive Plot ---
-    click_pts = get_clickable_points(vectors_unit)
-    heights_to_ground = np.abs(click_pts[:, 2] - ground_z)
-
+    # --- Build Realistic 3D Mesh Plot (Zero Heatmap, Zero Dot Clutter) ---
     verts = vectors_unit.reshape(-1, 3)
+    vert_heights = np.abs(verts[:, 2] - ground_z)
     i_idx = np.arange(0, len(verts), 3)
     j_idx = i_idx + 1
     k_idx = i_idx + 2
 
     fig = go.Figure()
 
-    # 1. Smooth Surface Mesh (with double-sided lighting so inside view looks crisp)
+    # 1. Realistic White & Black Shaded Surface Mesh (with direct hover height readout)
     fig.add_trace(
         go.Mesh3d(
             x=verts[:, 0],
@@ -594,21 +670,25 @@ with tab_inspector:
             i=i_idx,
             j=j_idx,
             k=k_idx,
-            intensity=verts[:, 2],
-            colorscale="Viridis",
+            vertexcolor=vertex_colors,
             opacity=surface_opacity,
             flatshading=False,
-            lighting=dict(ambient=0.55, diffuse=0.85, specular=0.25, roughness=0.5),
-            showscale=True,
-            colorbar=dict(title=f"Z ({work_unit})"),
-            hoverinfo="skip",
-            name="STL Surface",
+            lighting=dict(ambient=0.52, diffuse=0.88, specular=0.35, roughness=0.45, fresnel=0.2),
+            lightposition=dict(x=100, y=-200, z=300),
+            customdata=vert_heights,
+            hovertemplate=(
+                f"<b>X:</b> %{{x:.3f}} {work_unit}<br>"
+                f"<b>Y:</b> %{{y:.3f}} {work_unit}<br>"
+                f"<b>Z:</b> %{{z:.3f}} {work_unit}<br>"
+                f"<b>Height to Ground:</b> %{{customdata:.3f}} {work_unit}<extra></extra>"
+            ),
+            name="STL Part",
         )
     )
 
-    # Optional Wireframe Overlay (subsampled if huge so browser stays fast)
+    # Optional Wireframe Overlay
     if show_wireframe:
-        step_tri = max(1, len(vectors_unit) // 4000)
+        step_tri = max(1, len(vectors_unit) // 4500)
         sub_tris = vectors_unit[::step_tri]
         wx = np.column_stack([sub_tris[:, 0, 0], sub_tris[:, 1, 0], sub_tris[:, 2, 0], sub_tris[:, 0, 0], np.full(len(sub_tris), np.nan)]).ravel()
         wy = np.column_stack([sub_tris[:, 0, 1], sub_tris[:, 1, 1], sub_tris[:, 2, 1], sub_tris[:, 0, 1], np.full(len(sub_tris), np.nan)]).ravel()
@@ -619,38 +699,19 @@ with tab_inspector:
                 y=wy,
                 z=wz,
                 mode="lines",
-                line=dict(color="rgba(30, 30, 30, 0.35)", width=1),
+                line=dict(color="rgba(120, 130, 145, 0.35)", width=1),
                 hoverinfo="skip",
                 name="Wireframe",
             )
         )
 
-    # 2. Clickable Points Layer
-    fig.add_trace(
-        go.Scatter3d(
-            x=click_pts[:, 0],
-            y=click_pts[:, 1],
-            z=click_pts[:, 2],
-            mode="markers",
-            marker=dict(size=3, color=click_pts[:, 2], colorscale="Viridis", opacity=0.35),
-            customdata=heights_to_ground,
-            hovertemplate=(
-                f"<b>X:</b> %{{x:.4f}} {work_unit}<br>"
-                f"<b>Y:</b> %{{y:.4f}} {work_unit}<br>"
-                f"<b>Z:</b> %{{z:.4f}} {work_unit}<br>"
-                f"<b>Height to Ground:</b> %{{customdata:.4f}} {work_unit}<extra></extra>"
-            ),
-            name="Surface Points",
-        )
-    )
-
-    # 3. Visual 3D Coordinate Axes Triad (محاور) at Origin (0,0,0)
+    # 2. Visual 3D Coordinate Axes Triad (محاور) at Origin (0,0,0)
     if show_axes_triad:
-        axis_len = max(part_size_x, part_size_y, max_z - min_z, 1.0) * 0.25
+        axis_len = max(part_size_x, part_size_y, max_z - min_z, 1.0) * 0.22
         axes_specs = [
-            ("X Axis", [0, axis_len], [0, 0], [0, 0], "red"),
-            ("Y Axis", [0, 0], [0, axis_len], [0, 0], "limegreen"),
-            ("Z Axis", [0, 0], [0, 0], [0, axis_len], "dodgerblue"),
+            ("X Axis", [0, axis_len], [0, 0], [0, 0], "#EF4444"),
+            ("Y Axis", [0, 0], [0, axis_len], [0, 0], "#22C55E"),
+            ("Z Axis", [0, 0], [0, 0], [0, axis_len], "#3B82F6"),
         ]
         for ax_label, ax_xs, ax_ys, ax_zs, ax_color in axes_specs:
             fig.add_trace(
@@ -668,7 +729,7 @@ with tab_inspector:
                 )
             )
 
-    # 4. Plot All Custom X, Y, Z Points + Drop Lines
+    # 3. Plot All Custom X, Y, Z Points + Drop Lines
     for idx_cp, cp in enumerate(st.session_state["custom_points"], start=1):
         cx, cy, cz = cp["X"], cp["Y"], cp["Z"]
         fig.add_trace(
@@ -677,13 +738,13 @@ with tab_inspector:
                 y=[cy, cy],
                 z=[cz, ground_z],
                 mode="lines+markers",
-                line=dict(color="orange", width=5),
-                marker=dict(size=6, color="orange", symbol="circle"),
+                line=dict(color="#F97316", width=5),
+                marker=dict(size=6, color="#F97316", symbol="circle"),
                 name=f"Custom #{idx_cp} (H={abs(cz - ground_z):.3f} {work_unit})",
             )
         )
 
-    # 5. Highlight Active Clicked / Selected Point
+    # 4. Highlight Active Pinned Point
     if selected_pt is not None:
         px, py, pz = selected_pt
         fig.add_trace(
@@ -692,8 +753,8 @@ with tab_inspector:
                 y=[py],
                 z=[pz],
                 mode="markers",
-                marker=dict(size=8, color="red", symbol="diamond"),
-                name="Active Point",
+                marker=dict(size=8, color="#EF4444", symbol="diamond"),
+                name="Pinned Point",
             )
         )
         fig.add_trace(
@@ -702,47 +763,57 @@ with tab_inspector:
                 y=[py, py],
                 z=[pz, ground_z],
                 mode="lines+markers",
-                line=dict(color="red", width=6),
-                marker=dict(size=4, color="red"),
+                line=dict(color="#EF4444", width=6),
+                marker=dict(size=4, color="#EF4444"),
                 name=f"Height = {abs(pz - ground_z):.4f} {work_unit}",
             )
         )
 
+    # Apply preset camera only when a camera button was clicked (never fights manual rotation!)
+    active_cam = CAMERA_VIEWS[st.session_state["cam_preset"]]
     fig.update_layout(
-        height=640,
+        height=650,
         margin=dict(l=0, r=0, t=20, b=0),
+        uirevision=f"cam_v_{st.session_state['cam_trigger']}",
         scene=dict(
+            dragmode="orbit",
             xaxis_title=f"X ({work_unit})",
             yaxis_title=f"Y ({work_unit})",
             zaxis_title=f"Z ({work_unit})",
             aspectmode="data" if true_aspect else "cube",
+            camera=active_cam,
         ),
-        scene_camera=CAMERA_VIEWS[cam_preset],
         legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
     )
 
-    event = st.plotly_chart(
-        fig,
-        use_container_width=True,
-        on_select="rerun",
-        selection_mode="points",
-        key=f"stl_3d_viewer_{cam_preset}",
-    )
+    plot_cfg = {"scrollZoom": True, "displayModeBar": True}
 
-    if event and event.selection and event.selection.points:
-        pt_info = event.selection.points[0]
-        idx = pt_info.get("point_index", pt_info.get("pointNumber"))
-        if idx is not None and 0 <= idx < len(click_pts):
-            new_pt = tuple(float(v) for v in click_pts[idx])
-        else:
-            new_pt = (float(pt_info["x"]), float(pt_info["y"]), float(pt_info["z"]))
-
-        if st.session_state.get("selected_point") != new_pt:
-            st.session_state["selected_point"] = new_pt
-            st.rerun()
+    if interaction_mode.startswith("🎯"):
+        event = st.plotly_chart(
+            fig,
+            use_container_width=True,
+            config=plot_cfg,
+            on_select="rerun",
+            selection_mode="points",
+            key="stl_3d_pin_viewer",
+        )
+        if event and event.selection and event.selection.points:
+            pt_info = event.selection.points[0]
+            if "x" in pt_info and "y" in pt_info and "z" in pt_info:
+                new_pt = (float(pt_info["x"]), float(pt_info["y"]), float(pt_info["z"]))
+                if st.session_state.get("selected_point") != new_pt:
+                    st.session_state["selected_point"] = new_pt
+                    st.rerun()
+    else:
+        st.plotly_chart(
+            fig,
+            use_container_width=True,
+            config=plot_cfg,
+            key="stl_3d_orbit_viewer",
+        )
 
 # ==============================================================================
-# TAB 2: ROOM-SIZED PISTON MACHINE & CAR BUMPER FORMING
+# TAB 2: ROOM-SIZED PISTON MACHINE & CAR BUMPER FORMING (NO HEATMAP)
 # ==============================================================================
 with tab_pistons:
     st.subheader("🏭 Room-Sized Machine Bed & Part Forming Setup")
@@ -990,36 +1061,62 @@ with tab_pistons:
             else:
                 return "\n".join(f"{pid},{up:.5f}" for pid, up in zip(ids_s, ups_s))
 
+        # --- Visual Simulators (2D CAD Footprint + 3D Piston Pin-Bed, NO Heatmap) ---
         v_col1, v_col2 = st.columns(2)
         with v_col1:
-            with st.expander("🗺️ 2D Room-Bed Heatmap (Dashed Box = Part)", expanded=True):
-                fig_heat = go.Figure(
-                    data=go.Heatmap(
-                        z=full_grid_up,
-                        x=np.round(gx, 3),
-                        y=np.round(gy, 3),
-                        colorscale="Viridis",
-                        colorbar=dict(title=f"Go Up ({work_unit})"),
+            with st.expander("📐 2D Machine Bed & Active Piston Layout", expanded=True):
+                step_2d_r = max(1, rows_count // 55)
+                step_2d_c = max(1, cols_count // 55)
+                sub_2d_up = full_grid_up[::step_2d_r, ::step_2d_c]
+                sub_2d_gx = gx[::step_2d_c]
+                sub_2d_gy = gy[::step_2d_r]
+                sx_2d, sy_2d = np.meshgrid(sub_2d_gx, sub_2d_gy)
+
+                active_2d = (~np.isnan(sub_2d_up)) & (sub_2d_up > 1e-9)
+                idle_2d = (~np.isnan(sub_2d_up)) & (~active_2d)
+
+                fig_layout = go.Figure()
+                fig_layout.add_trace(
+                    go.Scatter(
+                        x=sx_2d[idle_2d],
+                        y=sy_2d[idle_2d],
+                        mode="markers",
+                        marker=dict(size=3, color="#CBD5E1"),
+                        name="Idle Pistons (0)",
+                        hoverinfo="skip",
                     )
                 )
-                fig_heat.add_shape(
+                fig_layout.add_trace(
+                    go.Scatter(
+                        x=sx_2d[active_2d],
+                        y=sy_2d[active_2d],
+                        mode="markers",
+                        marker=dict(size=4.5, color="#111827"),
+                        customdata=sub_2d_up[active_2d],
+                        hovertemplate=f"X: %{{x:.2f}}<br>Y: %{{y:.2f}}<br>Go Up: %{{customdata:.3f}} {work_unit}<extra></extra>",
+                        name="Active Forming Pistons",
+                    )
+                )
+                fig_layout.add_shape(
                     type="rect",
                     x0=part_bed_min_x,
                     y0=part_bed_min_y,
                     x1=part_bed_max_x,
                     y1=part_bed_max_y,
-                    line=dict(color="red", width=2, dash="dash"),
+                    line=dict(color="#EF4444", width=2, dash="dash"),
                 )
-                fig_heat.update_layout(
-                    height=380,
+                fig_layout.update_layout(
+                    height=390,
                     margin=dict(l=10, r=10, t=20, b=10),
                     xaxis_title=f"Bed X ({work_unit})",
                     yaxis_title=f"Bed Y ({work_unit})",
+                    yaxis_scaleanchor="x",
+                    legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
                 )
-                st.plotly_chart(fig_heat, use_container_width=True)
+                st.plotly_chart(fig_layout, use_container_width=True)
 
         with v_col2:
-            with st.expander("🦾 3D Virtual Piston Pin-Bed Simulation", expanded=True):
+            with st.expander("🦾 3D Virtual Piston Pin-Bed (Free Orbit)", expanded=True):
                 step_r = max(1, rows_count // 45)
                 step_c = max(1, cols_count // 45)
                 sub_up = full_grid_up[::step_r, ::step_c]
@@ -1037,6 +1134,8 @@ with tab_pistons:
                 line_y = np.column_stack([py_3d, py_3d, np.full_like(py_3d, np.nan)]).ravel()
                 line_z = np.column_stack([pz_bot, pz_top, np.full_like(pz_top, np.nan)]).ravel()
 
+                pin_colors = np.where(sub_up[valid_3d] > 1e-9, "#F8FAFC", "#334155")
+
                 fig_pins = go.Figure()
                 fig_pins.add_trace(
                     go.Scatter3d(
@@ -1044,7 +1143,7 @@ with tab_pistons:
                         y=line_y,
                         z=line_z,
                         mode="lines",
-                        line=dict(color="rgba(140, 160, 180, 0.45)", width=2),
+                        line=dict(color="rgba(148, 163, 184, 0.5)", width=2),
                         hoverinfo="skip",
                         name="Piston Shafts",
                     )
@@ -1058,17 +1157,19 @@ with tab_pistons:
                         marker=dict(
                             size=4,
                             symbol="square",
-                            color=sub_up[valid_3d],
-                            colorscale="Viridis",
-                            colorbar=dict(title=f"Go Up ({work_unit})"),
+                            color=pin_colors,
+                            line=dict(color="#0F172A", width=0.5),
                         ),
+                        customdata=sub_up[valid_3d],
+                        hovertemplate=f"X: %{{x:.2f}}<br>Y: %{{y:.2f}}<br>Go Up: %{{customdata:.3f}} {work_unit}<extra></extra>",
                         name="Piston Heads",
                     )
                 )
                 fig_pins.update_layout(
-                    height=380,
+                    height=390,
                     margin=dict(l=0, r=0, t=20, b=0),
                     scene=dict(
+                        dragmode="orbit",
                         xaxis_title=f"Bed X ({work_unit})",
                         yaxis_title=f"Bed Y ({work_unit})",
                         zaxis_title=f"Z ({work_unit})",
@@ -1076,7 +1177,7 @@ with tab_pistons:
                     ),
                     showlegend=False,
                 )
-                st.plotly_chart(fig_pins, use_container_width=True)
+                st.plotly_chart(fig_pins, use_container_width=True, config={"scrollZoom": True})
 
         st.markdown("### 🔍 Search Specific Pistons & Copy Snippet")
         s_col1, s_col2 = st.columns([3, 1])
